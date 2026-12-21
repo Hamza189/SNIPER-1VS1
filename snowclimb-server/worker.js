@@ -14,6 +14,7 @@ const WORLDS = 16;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_MSG = 2048;
 const STATE_RATE = 30;
+const STATE_BURST = 8;
 const COLORS = ["#ff6b8b", "#5aa0ff", "#ffd23f", "#5ad17a", "#b07cff", "#ff9a3d", "#45d4d4", "#ff5ad1"];
 const OUTFIT_SLOTS = ["skin", "head", "face", "neck", "back"];
 const PID_RE = /^GATO-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
@@ -285,11 +286,16 @@ export class LobbyDO {
         this.broadcast(room, { t: "start", world: room.world, countdown: 3 });
       }
     } else if (t === "state") {
+      if (room.state !== "race") return;
+      // Token bucket: STATE_RATE per second on average, but a burst of
+      // updates that waited in a phone's network queue is not dropped.
       const now = Date.now();
-      if (room.state !== "race" || now - client.lastState < 1000 / STATE_RATE) return;
+      client.tokens = Math.min(STATE_BURST, (client.tokens ?? STATE_BURST) + (now - (client.lastState || now)) * STATE_RATE / 1000);
       client.lastState = now;
+      if (client.tokens < 1) return;
+      client.tokens -= 1;
       const out = { t: "state", id: client.id };
-      for (const k of ["p", "y", "h", "v", "f", "s", "d"]) if (k in msg) out[k] = msg[k];
+      for (const k of ["p", "y", "h", "v", "f", "s", "d", "c"]) if (k in msg) out[k] = msg[k];
       this.broadcast(room, out, client);
     } else if (t === "finish") {
       if (room.state === "race" && !room.finished.has(client.id)) {
