@@ -10,7 +10,7 @@
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
-const WORLDS = 14;
+const WORLDS = 16;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const MAX_MSG = 2048;
 const STATE_RATE = 30;

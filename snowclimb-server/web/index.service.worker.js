@@ -4,7 +4,7 @@
 // Incrementing CACHE_VERSION will kick off the install event and force
 // previously cached resources to be updated from the network.
 /** @type {string} */
-const CACHE_VERSION = '1797813941|4740802';
+const CACHE_VERSION = '1797819734|4557070';
 /** @type {string} */
 const CACHE_PREFIX = 'Snow Climb-sw-cache-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
