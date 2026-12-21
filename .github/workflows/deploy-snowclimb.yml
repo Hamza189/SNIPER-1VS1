@@ -1,0 +1,46 @@
+# Publishes the Snow Climb server (snowclimb-server/worker.js, from Hamza189/Juego-para-ser-rico) to Cloudflare Workers
+# and checks it with the same bot the local online test uses.
+# Needs the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+name: Desplegar servidor Snow Climb
+on:
+  push:
+    branches: [claude/snowclimb-server]
+    paths: ['snowclimb-server/**', '.github/workflows/deploy-snowclimb.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: deploy-snowclimb
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publicar en Cloudflare
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: snowclimb-server
+          wranglerVersion: '4.42.0'
+      - name: Comprobar el servidor público
+        run: |
+          URL="${{ steps.deploy.outputs.deployment-url }}"
+          echo "::notice title=Servidor publicado::$URL"
+          sleep 5
+          curl -fsS "$URL/"
+          pip install -q "websockets>=14,<18"
+          python3 - "${URL/https:/wss:}" <<'PY'
+          import asyncio, json, sys, websockets
+          async def main(url):
+              async with websockets.connect(url) as ws:
+                  await ws.send(json.dumps({"t": "hello", "name": "Comprobacion"}))
+                  await ws.send(json.dumps({"t": "create", "public": False, "world": 1}))
+                  for _ in range(10):
+                      m = json.loads(await asyncio.wait_for(ws.recv(), 10))
+                      if m.get("t") == "room" and m.get("room"):
+                          print("::notice title=Sala de prueba creada::" + m["room"]["code"])
+                          return
+              sys.exit("no room")
+          asyncio.run(main(sys.argv[1]))
+          PY

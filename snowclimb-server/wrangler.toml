@@ -1,0 +1,17 @@
+# Snow Climb server on Cloudflare Workers (free plan, SQLite-backed Durable Objects).
+name = "snowclimb"
+main = "worker.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "LOBBY"
+class_name = "LobbyDO"
+
+[[durable_objects.bindings]]
+name = "SAVES"
+class_name = "SavesDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LobbyDO", "SavesDO"]
