@@ -28,7 +28,9 @@ jobs:
           URL="${{ steps.deploy.outputs.deployment-url }}"
           echo "::notice title=Servidor publicado::$URL"
           sleep 5
-          curl -fsS "$URL/"
+          curl -fsS "$URL/health"
+          curl -fsS "$URL/" | grep -q "<canvas" && echo "::notice title=Juego web::$URL"
+          curl -fsS -o /dev/null --compressed "$URL/index.pck"
           pip install -q "websockets>=14,<18"
           python3 - "${URL/https:/wss:}" <<'PY'
           import asyncio, json, sys, websockets

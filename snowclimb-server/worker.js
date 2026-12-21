@@ -30,8 +30,42 @@ function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), { status, headers: { "Content-Type": "application/json", ...CORS } });
 }
 
+// The web build (tools/pack_web.sh) is served from the same address when the
+// Worker has static assets: the game page at /, the server on WebSocket / and
+// /api/*. index.wasm and index.pck are stored gzipped in parts (25 MiB limit
+// per asset) and joined here.
+const BIG = { "/index.wasm": "application/wasm", "/index.pck": "application/octet-stream" };
+
+async function health(env, url) {
+  const r = await env.LOBBY.get(env.LOBBY.idFromName("main")).fetch(new Request(url.origin + "/stats"));
+  return new Response("Snow Climb server OK: " + (await r.text()) + "\n", { headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS } });
+}
+
+async function joinedAsset(env, url, ctx) {
+  const name = url.pathname.slice(1);
+  const man = await env.ASSETS.fetch(new Request(url.origin + "/parts.json"));
+  const info = man.ok ? (await man.json())[name] : null;
+  if (!info) return new Response("Not found", { status: 404 });
+  const { readable, writable } = new FixedLengthStream(info.size);
+  ctx.waitUntil((async () => {
+    try {
+      for (let i = 0; i < info.parts; i++) {
+        const r = await env.ASSETS.fetch(new Request(`${url.origin}/${name}.gz.${i}`));
+        if (!r.ok) throw new Error("missing part " + i);
+        await r.body.pipeTo(writable, { preventClose: i < info.parts - 1 });
+      }
+    } catch (e) {
+      await writable.abort(e);
+    }
+  })());
+  return new Response(readable, {
+    encodeBody: "manual",
+    headers: { "Content-Type": BIG[url.pathname], "Content-Encoding": "gzip", "Cache-Control": "public, max-age=600" },
+  });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket") {
       return env.LOBBY.get(env.LOBBY.idFromName("main")).fetch(request);
@@ -40,10 +74,13 @@ export default {
     if (url.pathname.startsWith("/api/")) {
       return env.SAVES.get(env.SAVES.idFromName("main")).fetch(request);
     }
-    if (url.pathname === "/" || url.pathname === "/health") {
-      const r = await env.LOBBY.get(env.LOBBY.idFromName("main")).fetch(new Request(url.origin + "/stats"));
-      return new Response("Snow Climb server OK: " + (await r.text()) + "\n", { headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS } });
+    if (url.pathname === "/health") return health(env, url);
+    if (env.ASSETS) {
+      if (BIG[url.pathname]) return joinedAsset(env, url, ctx);
+      if (url.pathname === "/parts.json" || /\.gz\.\d+$/.test(url.pathname)) return new Response("Not found", { status: 404 });
+      return env.ASSETS.fetch(request);
     }
+    if (url.pathname === "/") return health(env, url);
     return new Response("Not found", { status: 404 });
   },
 };
