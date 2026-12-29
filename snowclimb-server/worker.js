@@ -12,6 +12,12 @@
 //    the account, or gives this device the account the address already has.
 //    GET /api/mail tells whether it is set up: it needs the Worker secrets
 //    BREVO_API_KEY and MAIL_FROM. Addresses are stored only as a SHA-256.
+//  - Google sign-in, on only when the variable GOOGLE_CLIENT_ID is set. The
+//    game keeps a random ticket and opens GET /api/google/go?k=SHA-256(ticket)
+//    in the browser; Google sends its signed answer to /api/google/callback
+//    and the game collects it with POST /api/google/poll {id, secret, ticket}.
+//    Only the scope "openid" is asked for: no name and no address. The Google
+//    account number is stored as a SHA-256. There is no client secret.
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
@@ -416,6 +422,48 @@ async function sendCode(env, email, code) {
   }
 }
 
+// ---- Google sign-in
+
+const GOOGLE_CERTS = "https://www.googleapis.com/oauth2/v3/certs";
+const GOOGLE_WAIT = 5 * MINUTE;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** Number shown both in the game and on the page, so nobody signs in for a stranger's game. */
+const matchNumber = (k) => 1000 + parseInt(k.slice(0, 8), 16) % 9000;
+
+function page(title, body, headers = {}, status = 200) {
+  return new Response(`<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Snow Climb</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:linear-gradient(#8fc8ff,#eaf5ff);font-family:system-ui,sans-serif;color:#17336b;text-align:center}
+main{background:#fff;border-radius:28px;padding:32px 28px;margin:16px;max-width:400px;box-shadow:0 8px 0 #b9d6f5}h1{margin:0 0 12px;color:#2f7fe0}p{line-height:1.5}
+b.n{display:block;font-size:46px;letter-spacing:8px;margin:12px}a{display:inline-block;background:#2f7fe0;color:#fff;font-weight:700;text-decoration:none;padding:16px 28px;border-radius:16px}</style>
+<main><h1>${title}</h1>${body}</main></html>`, {
+    status, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", ...headers } });
+}
+
+const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+/** Google account number of a signed answer meant for us, or "" if anything is off. */
+async function googleUser(token, clientId, nonce) {
+  try {
+    const [h, p, s] = token.split(".");
+    const head = JSON.parse(new TextDecoder().decode(unb64(h)));
+    const body = JSON.parse(new TextDecoder().decode(unb64(p)));
+    if (head.alg !== "RS256") return "";
+    const certs = await (await fetch(GOOGLE_CERTS)).json();
+    const jwk = certs.keys.find((k) => k.kid === head.kid);
+    if (!jwk) return "";
+    const key = await crypto.subtle.importKey("jwk", { kty: "RSA", n: jwk.n, e: jwk.e, alg: "RS256" }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+    if (!(await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, unb64(s), new TextEncoder().encode(h + "." + p)))) return "";
+    const good = (body.iss === "https://accounts.google.com" || body.iss === "accounts.google.com")
+      && body.aud === clientId && body.nonce === nonce && body.exp * 1000 > Date.now() && /^\d{5,40}$/.test(body.sub);
+    return good ? body.sub : "";
+  } catch (e) {
+    console.log("google answer not valid", String(e));
+    return "";
+  }
+}
+
 export class SavesDO {
   constructor(state, env) {
     this.storage = state.storage;
@@ -426,7 +474,9 @@ export class SavesDO {
   async fetch(request) {
     const path = new URL(request.url).pathname;
     const mailOn = !!(this.env.BREVO_API_KEY && this.env.MAIL_FROM);
-    if (path === "/api/mail" && request.method === "GET") return json({ on: mailOn });
+    if (path === "/api/mail" && request.method === "GET") return json({ on: mailOn, google: !!this.env.GOOGLE_CLIENT_ID });
+    if (path === "/api/google/go" && request.method === "GET") return this.googleGo(request);
+    if (path === "/api/google/callback" && request.method === "POST") return this.googleBack(request);
     if (request.method !== "POST") return json({ error: "method" }, 405);
     const raw = await request.text();
     if (raw.length > MAX_SAVE + 1024) return json({ error: "too_big" }, 413);
@@ -451,6 +501,14 @@ export class SavesDO {
     if (path === "/api/load") {
       if (!acc || !acc.data) return json({ error: "not_found" }, 404);
       return json({ ok: true, data: acc.data, t: acc.t });
+    }
+    if (path === "/api/google/poll") {
+      if (!this.env.GOOGLE_CLIENT_ID) return json({ error: "google_off" }, 503);
+      const gk = "goo:" + await sha256hex(String(body.ticket || ""));
+      const hit = await this.storage.get(gk);
+      if (!hit || hit.until < Date.now()) return json({ wait: true });
+      await this.storage.delete(gk);
+      return this.tie("google", hit.g, id, secret, hash);
     }
     if (path === "/api/mail/start" || path === "/api/mail/verify") {
       if (!mailOn) return json({ error: "mail_off" }, 503);
@@ -506,7 +564,38 @@ export class SavesDO {
       else await this.storage.put(ck, pend);
       return json({ error: "wrong_mail_code", left: CODE_TRIES - pend.tries }, 401);
     }
-    const link = (await this.storage.get("mail:" + mh)) || { id: "", paid: "" };
+    await this.storage.delete(ck);
+    return this.tie("mail", mh, id, secret, hash);
+  }
+
+  /** The page before Google: whoever signs in must be looking at their own game. */
+  googleGo(request) {
+    const url = new URL(request.url);
+    const k = url.searchParams.get("k") || "";
+    if (!this.env.GOOGLE_CLIENT_ID || !HEX64.test(k)) return page("Ups", "<p>Este enlace no vale. Vuelve al juego y prueba otra vez.</p>", {}, 400);
+    const to = "https://accounts.google.com/o/oauth2/v2/auth?" + new URLSearchParams({
+      client_id: this.env.GOOGLE_CLIENT_ID, redirect_uri: url.origin + "/api/google/callback", response_type: "id_token",
+      response_mode: "form_post", scope: "openid", state: k, nonce: k, prompt: "select_account" });
+    return page("SNOW CLIMB", `<p>Sigue solo si en <strong>tu</strong> juego ves ahora este número:</p><b class="n">${matchNumber(k)}</b><p><a href="${to.replace(/&/g, "&amp;")}">Entrar con Google</a></p><p>Si no lo ves, cierra esta página: alguien podría querer usar tu cuenta.</p>`,
+      { "Set-Cookie": `g=${k}; Path=/api/google; Max-Age=${GOOGLE_WAIT / 1000}; HttpOnly; Secure; SameSite=None` });
+  }
+
+  async googleBack(request) {
+    const form = new URLSearchParams((await request.text()).slice(0, 8192));
+    const k = form.get("state") || "";
+    const same = (request.headers.get("Cookie") || "").split(/;\s*/).includes("g=" + k);
+    const sub = HEX64.test(k) && same && this.env.GOOGLE_CLIENT_ID ? await googleUser(form.get("id_token") || "", this.env.GOOGLE_CLIENT_ID, k) : "";
+    if (!sub) return page("No se ha podido entrar", "<p>Vuelve al juego y prueba otra vez.</p>", {}, 400);
+    const now = Date.now();
+    for (const [old, v] of await this.storage.list({ prefix: "goo:" })) if (v.until < now) await this.storage.delete(old);
+    await this.storage.put("goo:" + k, { g: await sha256hex("google:" + sub), until: now + GOOGLE_WAIT });
+    return page("¡Listo!", "<p>Ya puedes cerrar esta página y volver al juego.</p>", { "Set-Cookie": "g=; Path=/api/google; Max-Age=0; Secure; SameSite=None" });
+  }
+
+  /** Ties an address or Google account (`kind`, hash `mh`) to account `id`,
+   *  or gives this device the account it already had. */
+  async tie(kind, mh, id, secret, hash) {
+    const link = (await this.storage.get(kind + ":" + mh)) || { id: "", paid: "" };
     if (link.id && link.id !== id) {
       const okey = "acc:" + link.id;
       const alt = await sha256hex(link.id + ":" + secret);
@@ -514,7 +603,6 @@ export class SavesDO {
       if (other && other.data) {
         if (other.h !== alt) other.alt = [...(other.alt || []).filter((h) => h !== alt), alt].slice(-MAX_DEVICES);
         await this.storage.put(okey, other);
-        await this.storage.delete(ck);
         return json({ ok: true, other: true, id: link.id, data: other.data, t: other.t });
       }
     }
@@ -523,17 +611,16 @@ export class SavesDO {
     const now = Date.now();
     const acc = (await this.storage.get("acc:" + id)) || { h: hash, data: "", t: now, created: now };
     const writes = {};
-    if (acc.mail && acc.mail !== mh) {
-      const old = await this.storage.get("mail:" + acc.mail);
-      if (old) writes["mail:" + acc.mail] = { ...old, id: "" };
+    if (acc[kind] && acc[kind] !== mh) {
+      const old = await this.storage.get(kind + ":" + acc[kind]);
+      if (old) writes[kind + ":" + acc[kind]] = { ...old, id: "" };
     }
     if (!link.paid && !acc.paid) { link.paid = id; acc.paid = true; }
     link.id = id;
-    acc.mail = mh;
-    writes["mail:" + mh] = link;
+    acc[kind] = mh;
+    writes[kind + ":" + mh] = link;
     writes["acc:" + id] = acc;
     await this.storage.put(writes);
-    await this.storage.delete(ck);
     return json({ ok: true, reward: link.paid === id });
   }
 }
