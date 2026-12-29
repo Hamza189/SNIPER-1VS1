@@ -17,6 +17,9 @@
 const MAX_PLAYERS = 4;
 const WORLDS = 16;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
+// Plan of a house (scripts/home/home_layout.gd): level, ground and 4 characters per piece.
+const HOME_RE = /^[1-5][0-4]([A-Za-z0-9_-]{4}){0,240}$/;
 const MAX_MSG = 2048;
 const STATE_RATE = 30;
 const STATE_BURST = 8;
@@ -172,16 +175,31 @@ export class LobbyDO {
   info(room) {
     return {
       code: room.code, name: room.name, public: room.public, world: room.world, host: room.host.id,
-      state: room.state, max: room.max,
+      state: room.state, max: room.max, home: !!room.home,
       players: room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, outfit: p.outfit, ready: p.ready })),
     };
   }
 
   roomChanged(room) { this.broadcast(room, { t: "room", room: this.info(room) }); }
 
-  newRoom(host, isPublic, world, max) {
-    let code;
-    do {
+  // A house: the plan is a short text that only the owner changes. Its code is
+  // always the same one, so that friends can keep it.
+  openHome(client, msg) {
+    if (!HOME_RE.test(String(msg.home))) return;
+    const want = String(msg.code || "");
+    const old = CODE_RE.test(want) ? this.rooms.get(want) : null;
+    // The owner is back after losing the connection: the old room goes.
+    if (old && old.home && client.pid && old.owner === client.pid) this.leave(old.host);
+    const r = this.newRoom(client, false, 1, 8, want);
+    r.home = msg.home;
+    r.owner = client.pid;
+    r.name = "Casa de " + client.name;
+    this.join(client, r);
+  }
+
+  newRoom(host, isPublic, world, max, want = "") {
+    let code = CODE_RE.test(want) && !this.rooms.has(want) ? want : "";
+    if (!code) do {
       code = "";
       for (let i = 0; i < 5; i++) code += CODE_CHARS[Math.floor(Math.random() * CODE_CHARS.length)];
     } while (this.rooms.has(code));
@@ -201,6 +219,7 @@ export class LobbyDO {
     client.room = room;
     client.ready = false;
     client.color = this.freeColor(room);
+    if (room.home) this.send(client, { t: "home", home: room.home });
     room.players.push(client);
     this.roomChanged(room);
   }
@@ -211,6 +230,16 @@ export class LobbyDO {
     client.room = null;
     room.players = room.players.filter((p) => p !== client);
     if (room.players.length === 0) { this.rooms.delete(room.code); return; }
+    if (room.home && room.host === client) {
+      // Nobody stays in a house without its owner.
+      this.rooms.delete(room.code);
+      for (const p of room.players) {
+        p.room = null;
+        this.send(p, { t: "error", msg: client.name + " ha cerrado su casa" });
+        this.send(p, { t: "room", room: null });
+      }
+      return;
+    }
     if (room.host === client) {
       const oldDefault = room.name === "Sala de " + client.name;
       room.host = room.players[0];
@@ -240,7 +269,7 @@ export class LobbyDO {
   }
 
   openRooms() {
-    return [...this.rooms.values()].filter((r) => r.public && r.state === "lobby" && r.players.length < r.max);
+    return [...this.rooms.values()].filter((r) => !r.home && r.public && r.state === "lobby" && r.players.length < r.max);
   }
 
   handle(client, msg) {
@@ -255,6 +284,8 @@ export class LobbyDO {
       if (room) this.roomChanged(room);
     } else if (t === "list") {
       this.send(client, { t: "rooms", rooms: this.openRooms().slice(0, 30).map((r) => this.info(r)) });
+    } else if (t === "create" && msg.home !== undefined) {
+      this.openHome(client, msg);
     } else if (t === "create") {
       const maxP = Math.max(2, Math.min(8, parseInt(msg.max, 10) || MAX_PLAYERS));
       const r = this.newRoom(client, !!msg.public, clampWorld(msg.world ?? 1), maxP);
@@ -283,6 +314,13 @@ export class LobbyDO {
       this.send(client, { t: "room", room: null });
     } else if (!room) {
       this.send(client, { t: "error", msg: "No estás en ninguna sala" });
+    } else if (t === "home") {
+      if (room.home && room.host === client && HOME_RE.test(String(msg.home))) {
+        room.home = msg.home;
+        this.broadcast(room, { t: "home", home: room.home }, client);
+      }
+    } else if (room.home && t !== "state" && t !== "ping") {
+      // The rest is for races.
     } else if (t === "set_world") {
       if (room.host === client && room.state === "lobby") { room.world = clampWorld(msg.world ?? 1); this.roomChanged(room); }
     } else if (t === "set_max") {
@@ -306,7 +344,7 @@ export class LobbyDO {
         this.broadcast(room, { t: "start", world: room.world, countdown: 3 });
       }
     } else if (t === "state") {
-      if (room.state !== "race") return;
+      if (room.state !== "race" && !room.home) return;
       // Token bucket: STATE_RATE per second on average, but a burst of
       // updates that waited in a phone's network queue is not dropped.
       const now = Date.now();
