@@ -47,27 +47,42 @@ async function health(env, url) {
   return new Response("Snow Climb server OK: " + (await r.text()) + "\n", { headers: { "Content-Type": "text/plain; charset=utf-8", ...CORS } });
 }
 
-async function joinedAsset(env, url, ctx) {
+let manifest = null;  // parts.json never changes within a deployment
+
+async function joinedAsset(request, env, url, ctx) {
   const name = url.pathname.slice(1);
-  const man = await env.ASSETS.fetch(new Request(url.origin + "/parts.json"));
-  const info = man.ok ? (await man.json())[name] : null;
+  if (!manifest) {
+    const man = await env.ASSETS.fetch(new Request(url.origin + "/parts.json"));
+    if (man.ok) manifest = await man.json();
+  }
+  const info = manifest && manifest[name];
   if (!info) return new Response("Not found", { status: 404 });
+  // After 10 minutes the browser asks again, but with the tag it has: if the
+  // game is still the same, nothing is downloaded.
+  const headers = { "Content-Type": BIG[url.pathname], "Cache-Control": "public, max-age=600" };
+  if (info.tag) {
+    headers.ETag = `W/"${info.tag}"`;
+    const known = (request.headers.get("If-None-Match") || "").split(",").map((t) => t.trim().replace(/^W\//, ""));
+    if (known.includes(`"${info.tag}"`)) return new Response(null, { status: 304, headers });
+  }
+  headers["Content-Encoding"] = "gzip";
+  if (request.method === "HEAD") return new Response(null, { headers });
   const { readable, writable } = new FixedLengthStream(info.size);
+  // All the parts are asked for at once, so the next one is there in time.
+  const parts = Array.from({ length: info.parts }, (_, i) => env.ASSETS.fetch(new Request(`${url.origin}/${name}.gz.${i}`)));
+  for (const p of parts) p.catch(() => {});
   ctx.waitUntil((async () => {
     try {
-      for (let i = 0; i < info.parts; i++) {
-        const r = await env.ASSETS.fetch(new Request(`${url.origin}/${name}.gz.${i}`));
+      for (let i = 0; i < parts.length; i++) {
+        const r = await parts[i];
         if (!r.ok) throw new Error("missing part " + i);
-        await r.body.pipeTo(writable, { preventClose: i < info.parts - 1 });
+        await r.body.pipeTo(writable, { preventClose: i < parts.length - 1 });
       }
     } catch (e) {
-      await writable.abort(e);
+      await writable.abort(e).catch(() => {});
     }
   })());
-  return new Response(readable, {
-    encodeBody: "manual",
-    headers: { "Content-Type": BIG[url.pathname], "Content-Encoding": "gzip", "Cache-Control": "public, max-age=600" },
-  });
+  return new Response(readable, { encodeBody: "manual", headers });
 }
 
 export default {
@@ -82,7 +97,7 @@ export default {
     }
     if (url.pathname === "/health") return health(env, url);
     if (env.ASSETS) {
-      if (BIG[url.pathname]) return joinedAsset(env, url, ctx);
+      if (BIG[url.pathname]) return joinedAsset(request, env, url, ctx);
       if (url.pathname === "/parts.json" || /\.gz\.\d+$/.test(url.pathname)) return new Response("Not found", { status: 404 });
       return env.ASSETS.fetch(request);
     }
