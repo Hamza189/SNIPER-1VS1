@@ -12,6 +12,10 @@ class_name = "LobbyDO"
 name = "SAVES"
 class_name = "SavesDO"
 
+# Google sign-in (server/README.md). Public identifier, not a secret.
+[vars]
+GOOGLE_CLIENT_ID = "965054458061-sfgv0o2q0dnukonav7334loktd0c4chg.apps.googleusercontent.com"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["LobbyDO", "SavesDO"]

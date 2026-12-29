@@ -18,6 +18,7 @@
 //    and the game collects it with POST /api/google/poll {id, secret, ticket}.
 //    Only the scope "openid" is asked for: no name and no address. The Google
 //    account number is stored as a SHA-256. There is no client secret.
+//  - GET /privacidad → privacy page that Google asks for.
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
@@ -105,6 +106,7 @@ export default {
       return env.SAVES.get(env.SAVES.idFromName("main")).fetch(request);
     }
     if (url.pathname === "/health") return health(env, url);
+    if (url.pathname === "/privacidad") return page("Privacidad", PRIVACY);
     if (env.ASSETS) {
       if (BIG[url.pathname]) return joinedAsset(request, env, url, ctx);
       if (url.pathname === "/parts.json" || /\.gz\.\d+$/.test(url.pathname)) return new Response("Not found", { status: 404 });
@@ -441,6 +443,16 @@ b.n{display:block;font-size:46px;letter-spacing:8px;margin:12px}a{display:inline
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", ...headers } });
 }
 
+/** What this server keeps. Update it whenever that changes. */
+const PRIVACY = `<div style="text-align:left"><p>Snow Climb es un juego. Se puede jugar sin cuenta y no lleva anuncios ni programas de seguimiento.</p>
+<p><strong>Qué guardamos.</strong> Tu número de jugador, tu código de recuperación cifrado y tu partida: nombre que elijas en el juego, monedas, récords, ropa y casa.</p>
+<p><strong>Si entras con Google.</strong> Solo recibimos el número de tu cuenta, y lo guardamos cifrado para reconocerte en otro dispositivo. No pedimos ni recibimos tu nombre, tu correo, tu foto ni tu contraseña.</p>
+<p><strong>Si entras con correo.</strong> Usamos tu dirección para enviarte el código mediante Brevo. En nuestro servidor queda solo cifrada.</p>
+<p><strong>Al jugar online.</strong> Los demás jugadores ven tu nombre y tu gatito, y tu casa quien tenga tu código.</p>
+<p><strong>Con quién se comparte.</strong> No vendemos ni cedemos datos. El servidor está en Cloudflare, que recibe tu dirección IP como cualquier web.</p>
+<p><strong>Borrar tus datos.</strong> Escribe al correo de contacto que sale en la pantalla de Google al entrar, con tu número de jugador. También puedes quitar el acceso desde tu cuenta de Google.</p>
+<p>Actualizado el 29 de diciembre de 2026.</p></div><p><a href="/">Jugar</a></p>`;
+
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 
 /** Google account number of a signed answer meant for us, or "" if anything is off. */
@@ -576,7 +588,7 @@ export class SavesDO {
     const to = "https://accounts.google.com/o/oauth2/v2/auth?" + new URLSearchParams({
       client_id: this.env.GOOGLE_CLIENT_ID, redirect_uri: url.origin + "/api/google/callback", response_type: "id_token",
       response_mode: "form_post", scope: "openid", state: k, nonce: k, prompt: "select_account" });
-    return page("SNOW CLIMB", `<p>Sigue solo si en <strong>tu</strong> juego ves ahora este número:</p><b class="n">${matchNumber(k)}</b><p><a href="${to.replace(/&/g, "&amp;")}">Entrar con Google</a></p><p>Si no lo ves, cierra esta página: alguien podría querer usar tu cuenta.</p>`,
+    return page("SNOW CLIMB", `<p>Sigue solo si en <strong>tu</strong> juego ves ahora este número:</p><b class="n">${matchNumber(k)}</b><p><a href="${to.replace(/&/g, "&amp;")}">Entrar con Google</a></p><p>Si no lo ves, cierra esta página: alguien podría querer usar tu cuenta.</p><p>Guardamos solo el número de tu cuenta, cifrado. <a style="all:revert" href="/privacidad">Privacidad</a></p>`,
       { "Set-Cookie": `g=${k}; Path=/api/google; Max-Age=${GOOGLE_WAIT / 1000}; HttpOnly; Secure; SameSite=None` });
   }
 
