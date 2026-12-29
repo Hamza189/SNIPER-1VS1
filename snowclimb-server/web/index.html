@@ -1,100 +1,49 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="es">
 	<head>
 		<meta charset="utf-8">
-		<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0">
+		<!-- viewport-fit=cover: up to the edges of an iPhone, notch included (see window.scSafe). -->
+		<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+		<meta name="theme-color" content="#87ccf2">
+		<meta name="apple-mobile-web-app-capable" content="yes">
+		<meta name="mobile-web-app-capable" content="yes">
+		<meta name="apple-mobile-web-app-title" content="Snow Climb">
+		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+		<meta name="description" content="Un gatito diminuto escala mundos de objetos gigantes. Gratis, en el móvil y en el ordenador, y con amigos.">
 		<title>Snow Climb</title>
 		<style>
-html, body, #canvas {
-	margin: 0;
-	padding: 0;
-	border: 0;
-}
-
+html, body, #canvas { margin: 0; padding: 0; border: 0; }
+html, body { position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none; }
 body {
 	color: white;
-	background-color: black;
-	overflow: hidden;
+	background: linear-gradient(#5cadf9, #14409b);
 	touch-action: none;
+	-webkit-user-select: none; user-select: none;
+	-webkit-touch-callout: none;
+	-webkit-tap-highlight-color: transparent;
+	-webkit-text-size-adjust: 100%;
 }
-
-#canvas {
-	display: block;
-}
-
-#canvas:focus {
-	outline: none;
-}
-
-#status, #status-splash, #status-progress {
-	position: absolute;
-	left: 0;
-	right: 0;
-}
-
-#status, #status-splash {
-	top: 0;
-	bottom: 0;
-}
-
+input, textarea { -webkit-user-select: text; user-select: text; }
+#canvas { display: block; }
+#canvas:focus { outline: none; }
+#safe { position: fixed; visibility: hidden; pointer-events: none; padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
 #status {
-	background-color: #87ccf2;
-	display: flex;
-	flex-direction: column;
-	justify-content: center;
-	align-items: center;
-	visibility: hidden;
+	position: absolute; inset: 0;
+	display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 3vmin;
+	background: linear-gradient(#5cadf9, #14409b);
+	font: 600 max(16px, 2.6vmin) ui-rounded, 'SF Pro Rounded', 'Baloo 2', 'Trebuchet MS', sans-serif;
+	transition: opacity .35s;
 }
-
-#status-splash {
-	max-height: 100%;
-	max-width: 100%;
-	margin: auto;
-}
-
-#status-splash.show-image--false {
-	display: none;
-}
-
-#status-splash.fullsize--true {
-	height: 100%;
-	width: 100%;
-	object-fit: contain;
-}
-
-#status-splash.use-filter--false {
-	image-rendering: pixelated;
-}
-
-#status-progress, #status-notice {
-	display: none;
-}
-
-#status-progress {
-	bottom: 10%;
-	width: 50%;
-	margin: 0 auto;
-}
-
-#status-notice {
-	background-color: #5b3943;
-	border-radius: 0.5rem;
-	border: 1px solid #9b3943;
-	color: #e0e0e0;
-	font-family: 'Noto Sans', 'Droid Sans', Arial, sans-serif;
-	line-height: 1.3;
-	margin: 0 2rem;
-	overflow: hidden;
-	padding: 1rem;
-	text-align: center;
-	z-index: 1;
-}
+#status-splash { width: min(78vw, 66vh); height: auto; -webkit-user-drag: none; pointer-events: none; animation: breathe 2.6s ease-in-out infinite; }
+@keyframes breathe { 50% { transform: translateY(-1.2%) scale(1.012); } }
+#bar { width: min(62vw, 340px); height: 18px; padding: 4px; border-radius: 99px; background: rgba(6, 26, 74, .55); box-shadow: 0 2px 0 rgba(255, 255, 255, .22); }
+#fill { width: 0; min-width: 18px; height: 100%; border-radius: 99px; background: linear-gradient(#ffdc6b, #ffab1f); transition: width .25s; }
+#say { min-height: 1.4em; text-shadow: 0 2px 0 rgba(6, 26, 74, .5); }
+#status-notice { display: none; margin: 0 2rem; padding: 1rem 1.4rem; border-radius: 1rem; background: rgba(6, 26, 74, .8); line-height: 1.4; text-align: center; -webkit-user-select: text; user-select: text; }
 		</style>
-		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
-<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
-<link rel="manifest" href="index.manifest.json">
-<script>
+		<script>
 (function () {
+	'use strict';
 	// Real speed of the screen: the shortest steady gap between two pictures.
 	var last = 0, gaps = [], best = 0;
 	function tick(t) {
@@ -105,13 +54,64 @@ body {
 			gaps.sort(function (a, b) { return a - b; });
 			var hz = 1000 / gaps[15];
 			gaps = [];
-			var known = [60, 72, 75, 90, 100, 120, 144, 165, 240];
+			var known = [30, 60, 72, 75, 90, 100, 120, 144, 165, 240];
 			for (var i = 0; i < known.length; i++) if (Math.abs(hz - known[i]) < known[i] * 0.04) hz = known[i];
 			if (hz > best) { best = hz; window.scHz = Math.round(hz); }
 		}
 		requestAnimationFrame(tick);
 	}
 	requestAnimationFrame(tick);
+
+	// Notch and home bar, as shares of the page: "left,top,right,bottom".
+	window.scSafe = function () {
+		var e = document.getElementById('safe');
+		if (!e || !innerWidth || !innerHeight) return '0,0,0,0';
+		var s = getComputedStyle(e), f = parseFloat;
+		return [f(s.paddingLeft) / innerWidth, f(s.paddingTop) / innerHeight, f(s.paddingRight) / innerWidth, f(s.paddingBottom) / innerHeight].join(',');
+	};
+
+	// How this device puts the game among its apps: 'ios' (by hand, from the
+	// share menu), 'ask' (the browser does it) or '' (it is there already, or cannot).
+	var offer = null;
+	addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); offer = e; });
+	addEventListener('appinstalled', function () { offer = null; });
+	window.scInstall = function () {
+		if (navigator.standalone || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches) return '';
+		if (/iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)) return 'ios';
+		return offer ? 'ask' : '';
+	};
+	window.scInstallNow = function () { if (offer) { offer.prompt(); offer = null; } };
+
+	// Sound: silent while the page is hidden, and back afterwards. An iPhone stops
+	// it for good after a call or another app, unless asked again from a touch.
+	var sounds = [];
+	['AudioContext', 'webkitAudioContext'].forEach(function (n) {
+		var Base = window[n];
+		if (!Base) return;
+		window[n] = class extends Base { constructor(o) { super(o); sounds.push(this); } };
+	});
+	window.scSounds = function () { return sounds.map(function (c) { return c.state; }).join(); };  // to look at it
+	function each(what) {
+		sounds.forEach(function (c) { if (c.state !== 'closed') { try { c[what]().catch(function () {}); } catch (e) {} } });
+	}
+	function wake() { if (!document.hidden && sounds.some(function (c) { return c.state !== 'running'; })) each('resume'); }
+	['pointerup', 'touchend', 'keydown'].forEach(function (e) { addEventListener(e, wake, { capture: true, passive: true }); });
+	var heard = false;
+	document.addEventListener('visibilitychange', function () {
+		if (document.hidden) { heard = sounds.some(function (c) { return c.state === 'running'; }); each('suspend'); }
+		else if (heard) { wake(); setTimeout(wake, 350); }
+	});
+
+	// A game, not a page: no zoom, no magnifier, no menu of a long touch; and the
+	// page goes back to its place when the keyboard closes.
+	['gesturestart', 'dblclick', 'contextmenu'].forEach(function (e) {
+		document.addEventListener(e, function (x) { x.preventDefault(); }, { passive: false });
+	});
+	document.addEventListener('focusout', function () { setTimeout(function () { scrollTo(0, 0); }, 60); });
+
+	// The browser must not throw the saved game away to make room.
+	if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+
 	// A new version replaces the stored one at once, if nobody is playing yet.
 	if (!('serviceWorker' in navigator)) return;
 	var sw = navigator.serviceWorker, had = !!sw.controller, busy = false, done = false;
@@ -125,127 +125,51 @@ body {
 		if (!document.hidden) sw.getRegistration().then(function (r) { if (r) r.update().catch(function () {}); });
 	});
 })();
-</script>
+		</script>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
+<link rel="manifest" href="index.manifest.json">
+
 	</head>
 	<body>
-		<canvas id="canvas">
-			Your browser does not support the canvas tag.
-		</canvas>
-
-		<noscript>
-			Your browser does not support JavaScript.
-		</noscript>
-
+		<canvas id="canvas">Este navegador no puede con el juego: prueba con otro más nuevo.</canvas>
+		<noscript>El juego necesita JavaScript.</noscript>
+		<div id="safe"></div>
 		<div id="status">
-			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
-			<progress id="status-progress"></progress>
+			<img id="status-splash" src="index.png" alt="Snow Climb">
+			<div id="bar"><div id="fill"></div></div>
+			<div id="say">Cargando…</div>
 			<div id="status-notice"></div>
 		</div>
-
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":46121356,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
-const GODOT_THREADS_ENABLED = false;
-const engine = new Engine(GODOT_CONFIG);
-
 (function () {
-	const statusOverlay = document.getElementById('status');
-	const statusProgress = document.getElementById('status-progress');
-	const statusNotice = document.getElementById('status-notice');
+	const engine = new Engine({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":47404636,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"});
+	const $ = (id) => document.getElementById(id);
 
-	let initializing = true;
-	let statusMode = '';
-
-	function setStatusMode(mode) {
-		if (statusMode === mode || !initializing) {
-			return;
-		}
-		if (mode === 'hidden') {
-			statusOverlay.remove();
-			initializing = false;
-			return;
-		}
-		statusOverlay.style.visibility = 'visible';
-		statusProgress.style.display = mode === 'progress' ? 'block' : 'none';
-		statusNotice.style.display = mode === 'notice' ? 'block' : 'none';
-		statusMode = mode;
-	}
-
-	function setStatusNotice(text) {
-		while (statusNotice.lastChild) {
-			statusNotice.removeChild(statusNotice.lastChild);
-		}
-		const lines = text.split('\n');
-		lines.forEach((line) => {
-			statusNotice.appendChild(document.createTextNode(line));
-			statusNotice.appendChild(document.createElement('br'));
-		});
-	}
-
-	function displayFailureNotice(err) {
+	function fail(err) {
 		console.error(err);
-		if (err instanceof Error) {
-			setStatusNotice(err.message);
-		} else if (typeof err === 'string') {
-			setStatusNotice(err);
-		} else {
-			setStatusNotice('An unknown error occurred.');
-		}
-		setStatusMode('notice');
-		initializing = false;
+		$('bar').style.display = $('say').style.display = 'none';
+		$('status-notice').style.display = 'block';
+		$('status-notice').textContent = err;
 	}
 
-	const missing = Engine.getMissingFeatures({
-		threads: GODOT_THREADS_ENABLED,
-	});
-
+	const missing = Engine.getMissingFeatures({ threads: false });
 	if (missing.length !== 0) {
-		if (GODOT_CONFIG['serviceWorker'] && GODOT_CONFIG['ensureCrossOriginIsolationHeaders'] && 'serviceWorker' in navigator) {
-			let serviceWorkerRegistrationPromise;
-			try {
-				serviceWorkerRegistrationPromise = navigator.serviceWorker.getRegistration();
-			} catch (err) {
-				serviceWorkerRegistrationPromise = Promise.reject(new Error('Service worker registration failed.'));
-			}
-			// There's a chance that installing the service worker would fix the issue
-			Promise.race([
-				serviceWorkerRegistrationPromise.then((registration) => {
-					if (registration != null) {
-						return Promise.reject(new Error('Service worker already exists.'));
-					}
-					return registration;
-				}).then(() => engine.installServiceWorker()),
-				// For some reason, `getRegistration()` can stall
-				new Promise((resolve) => {
-					setTimeout(() => resolve(), 2000);
-				}),
-			]).then(() => {
-				// Reload if there was no error.
-				window.location.reload();
-			}).catch((err) => {
-				console.error('Error while registering service worker:', err);
-			});
-		} else {
-			// Display the message as usual
-			const missingMsg = 'Error\nThe following features required to run Godot projects on the Web are missing:\n';
-			displayFailureNotice(missingMsg + missing.join('\n'));
-		}
-	} else {
-		setStatusMode('progress');
-		engine.startGame({
-			'onProgress': function (current, total) {
-				if (current > 0 && total > 0) {
-					statusProgress.value = current;
-					statusProgress.max = total;
-				} else {
-					statusProgress.removeAttribute('value');
-					statusProgress.removeAttribute('max');
-				}
-			},
-		}).then(() => {
-			setStatusMode('hidden');
-		}, displayFailureNotice);
+		fail('Este navegador no puede con el juego. Actualízalo o prueba con otro.\n' + missing.join(' · '));
+		return;
 	}
+	engine.startGame({
+		onProgress(current, total) {
+			const p = total > 0 ? Math.min(current / total, 1) : 0;
+			$('fill').style.width = p * 100 + '%';
+			$('say').textContent = p >= 1 ? 'Preparando la nieve…' : 'Cargando… ' + Math.floor(p * 100) + ' %';
+		},
+	}).then(() => {
+		$('status').style.opacity = 0;
+		$('status').style.pointerEvents = 'none';
+		setTimeout(() => $('status').remove(), 400);
+	}, (err) => fail('No se ha podido cargar el juego. Mira la conexión y recarga la página.\n' + (err && err.message || err)));
 }());
 		</script>
 	</body>
