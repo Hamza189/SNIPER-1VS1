@@ -7,6 +7,11 @@
 //  - POST /api/save {id, secret, data} and POST /api/load {id, secret} →
 //    SavesDO "main". An account is the player id (GATO-XXXX-XXXX) plus a
 //    secret recovery code made on the device; only its SHA-256 is stored.
+//  - POST /api/mail/start {id, secret, email} sends a 6-digit code to that
+//    address and POST /api/mail/verify {id, secret, email, code} ties it to
+//    the account, or gives this device the account the address already has.
+//    GET /api/mail tells whether it is set up: it needs the Worker secrets
+//    BREVO_API_KEY and MAIL_FROM. Addresses are stored only as a SHA-256.
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
@@ -320,36 +325,162 @@ async function sha256hex(text) {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const CODE_LIFE = 10 * MINUTE;
+const CODE_TRIES = 5;
+const MAILS_PER_HOUR = 5; // to one address
+const MAILS_PER_IP = 12; // per hour
+const MAILS_PER_DAY = 280; // the free mail plan allows 300
+const MAX_DEVICES = 10;
+const EMAIL_RE = /^[^\s@<>"',;:\\()[\]]{1,64}@[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,24}$/;
+
+function sixDigits() {
+  const n = new Uint32Array(1);
+  do crypto.getRandomValues(n); while (n[0] >= 4294000000);
+  return String(n[0] % 1000000).padStart(6, "0");
+}
+
+async function sendCode(env, email, code) {
+  const html = `<div style="font-family:Arial,sans-serif;max-width:420px;margin:auto;padding:24px;text-align:center;color:#17336b">
+<h1 style="color:#2f7fe0;margin:0 0 12px">SNOW CLIMB</h1><p>Tu c&oacute;digo para guardar la partida es:</p>
+<p style="font-size:38px;font-weight:bold;letter-spacing:8px;background:#e6f1ff;border-radius:16px;padding:16px;margin:16px 0">${code}</p>
+<p>Caduca en 10 minutos. Si no lo has pedido t&uacute;, ignora este correo.</p></div>`;
+  try {
+    const r = await fetch(env.MAIL_API || "https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": env.BREVO_API_KEY, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        sender: { name: "Snow Climb", email: env.MAIL_FROM }, to: [{ email }],
+        subject: `${code} es tu código de Snow Climb`, htmlContent: html,
+      }),
+    });
+    if (!r.ok) console.log("mail service said", r.status);
+    return r.ok;
+  } catch (e) {
+    console.log("mail service unreachable", String(e));
+    return false;
+  }
+}
+
 export class SavesDO {
   constructor(state, env) {
     this.storage = state.storage;
+    this.env = env;
+    this.ips = new Map(); // address → times of the last hour; never written to disk
   }
 
   async fetch(request) {
     const path = new URL(request.url).pathname;
+    const mailOn = !!(this.env.BREVO_API_KEY && this.env.MAIL_FROM);
+    if (path === "/api/mail" && request.method === "GET") return json({ on: mailOn });
     if (request.method !== "POST") return json({ error: "method" }, 405);
     const raw = await request.text();
     if (raw.length > MAX_SAVE + 1024) return json({ error: "too_big" }, 413);
     let body;
     try { body = JSON.parse(raw); } catch (e) { return json({ error: "json" }, 400); }
+    if (!body || typeof body !== "object") return json({ error: "json" }, 400);
     const id = String(body.id || "");
     const secret = String(body.secret || "");
     if (!PID_RE.test(id) || !SECRET_RE.test(secret)) return json({ error: "bad_id" }, 400);
     const key = "acc:" + id;
     const hash = await sha256hex(id + ":" + secret);
     const acc = await this.storage.get(key);
-    if (acc && acc.h !== hash) return json({ error: "wrong_code" }, 403);
+    // `alt`: devices that entered with the account's e-mail.
+    if (acc && acc.h !== hash && !(acc.alt || []).includes(hash)) return json({ error: "wrong_code" }, 403);
     if (path === "/api/save") {
       const data = typeof body.data === "string" ? body.data : JSON.stringify(body.data ?? null);
       if (data.length > MAX_SAVE) return json({ error: "too_big" }, 413);
       const t = Date.now();
-      await this.storage.put(key, { h: hash, data, t, created: acc ? acc.created : t });
+      await this.storage.put(key, { ...(acc || { h: hash, created: t }), data, t });
       return json({ ok: true, t });
     }
     if (path === "/api/load") {
-      if (!acc) return json({ error: "not_found" }, 404);
+      if (!acc || !acc.data) return json({ error: "not_found" }, 404);
       return json({ ok: true, data: acc.data, t: acc.t });
     }
+    if (path === "/api/mail/start" || path === "/api/mail/verify") {
+      if (!mailOn) return json({ error: "mail_off" }, 503);
+      const email = String(body.email || "").trim().toLowerCase();
+      if (email.length > 100 || !EMAIL_RE.test(email)) return json({ error: "bad_email" }, 400);
+      const mh = await sha256hex("mail:" + email);
+      if (path === "/api/mail/start") return this.mailStart(request, email, mh, id);
+      return this.mailVerify(mh, id, secret, hash, String(body.code || "").replace(/\D/g, ""));
+    }
     return json({ error: "not_found" }, 404);
+  }
+
+  async mailStart(request, email, mh, id) {
+    const now = Date.now();
+    const ip = request.headers.get("CF-Connecting-IP") || "";
+    for (const [k, v] of this.ips) if (now - v[v.length - 1] > HOUR) this.ips.delete(k);
+    const byIp = (this.ips.get(ip) || []).filter((t) => now - t < HOUR);
+    if (byIp.length >= MAILS_PER_IP) return json({ error: "too_many" }, 429);
+
+    const code = sixDigits();
+    const codeHash = await sha256hex(`${mh}:${id}:${code}`);
+    const sent = ((await this.storage.get("sent:" + mh)) || []).filter((t) => now - t < HOUR);
+    const last = sent[sent.length - 1] || 0;
+    const gap = (Number(this.env.MAIL_WAIT) || 60) * 1000; // shorter only in tests
+    if (now - last < gap) return json({ error: "wait", wait: Math.ceil((gap - now + last) / 1000) }, 429);
+    if (sent.length >= MAILS_PER_HOUR) return json({ error: "too_many" }, 429);
+    const day = Math.floor(now / (24 * HOUR));
+    let total = await this.storage.get("mail-day");
+    if (!total || total.day !== day) {
+      total = { day, n: 0 };
+      // Once a day: forget old codes and counters.
+      for (const [k, v] of await this.storage.list({ prefix: "code:" })) if (v.until < now) await this.storage.delete(k);
+      for (const [k, v] of await this.storage.list({ prefix: "sent:" })) if (now - v[v.length - 1] > HOUR) await this.storage.delete(k);
+    }
+    if (total.n >= MAILS_PER_DAY) return json({ error: "full" }, 429);
+    // Counted before sending, so requests at the same time cannot slip through.
+    byIp.push(now);
+    this.ips.set(ip, byIp);
+    total.n++;
+    await this.storage.put({ "mail-day": total, ["sent:" + mh]: [...sent, now], [`code:${mh}:${id}`]: { h: codeHash, until: now + CODE_LIFE, tries: 0 } });
+    if (!(await sendCode(this.env, email, code))) return json({ error: "not_sent" }, 502);
+    return json({ ok: true });
+  }
+
+  async mailVerify(mh, id, secret, hash, code) {
+    const codeHash = await sha256hex(`${mh}:${id}:${code}`);
+    const ck = `code:${mh}:${id}`;
+    const pend = await this.storage.get(ck);
+    if (!pend || pend.until < Date.now()) return json({ error: "expired" }, 410);
+    if (pend.h !== codeHash) {
+      pend.tries++;
+      if (pend.tries >= CODE_TRIES) await this.storage.delete(ck);
+      else await this.storage.put(ck, pend);
+      return json({ error: "wrong_mail_code", left: CODE_TRIES - pend.tries }, 401);
+    }
+    const link = (await this.storage.get("mail:" + mh)) || { id: "", paid: "" };
+    if (link.id && link.id !== id) {
+      const okey = "acc:" + link.id;
+      const alt = await sha256hex(link.id + ":" + secret);
+      const other = await this.storage.get(okey);
+      if (other && other.data) {
+        if (other.h !== alt) other.alt = [...(other.alt || []).filter((h) => h !== alt), alt].slice(-MAX_DEVICES);
+        await this.storage.put(okey, other);
+        await this.storage.delete(ck);
+        return json({ ok: true, other: true, id: link.id, data: other.data, t: other.t });
+      }
+    }
+    // The coins are for one account per address and one address per account;
+    // asking again gives the same answer, and the game pays only once.
+    const now = Date.now();
+    const acc = (await this.storage.get("acc:" + id)) || { h: hash, data: "", t: now, created: now };
+    const writes = {};
+    if (acc.mail && acc.mail !== mh) {
+      const old = await this.storage.get("mail:" + acc.mail);
+      if (old) writes["mail:" + acc.mail] = { ...old, id: "" };
+    }
+    if (!link.paid && !acc.paid) { link.paid = id; acc.paid = true; }
+    link.id = id;
+    acc.mail = mh;
+    writes["mail:" + mh] = link;
+    writes["acc:" + id] = acc;
+    await this.storage.put(writes);
+    await this.storage.delete(ck);
+    return json({ ok: true, reward: link.paid === id });
   }
 }
