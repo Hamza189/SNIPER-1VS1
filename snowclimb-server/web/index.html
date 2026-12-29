@@ -93,7 +93,39 @@ body {
 		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
 <link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
 <link rel="manifest" href="index.manifest.json">
-
+<script>
+(function () {
+	// Real speed of the screen: the shortest steady gap between two pictures.
+	var last = 0, gaps = [], best = 0;
+	function tick(t) {
+		var d = t - last;
+		last = t;
+		if (d > 2 && d < 60) gaps.push(d);
+		if (gaps.length >= 60) {
+			gaps.sort(function (a, b) { return a - b; });
+			var hz = 1000 / gaps[15];
+			gaps = [];
+			var known = [60, 72, 75, 90, 100, 120, 144, 165, 240];
+			for (var i = 0; i < known.length; i++) if (Math.abs(hz - known[i]) < known[i] * 0.04) hz = known[i];
+			if (hz > best) { best = hz; window.scHz = Math.round(hz); }
+		}
+		requestAnimationFrame(tick);
+	}
+	requestAnimationFrame(tick);
+	// A new version replaces the stored one at once, if nobody is playing yet.
+	if (!('serviceWorker' in navigator)) return;
+	var sw = navigator.serviceWorker, had = !!sw.controller, busy = false, done = false;
+	['pointerdown', 'keydown', 'touchstart'].forEach(function (e) {
+		addEventListener(e, function () { busy = true; }, { capture: true, passive: true });
+	});
+	sw.addEventListener('controllerchange', function () {
+		if (had && !busy && !done) { done = true; location.reload(); }
+	});
+	document.addEventListener('visibilitychange', function () {
+		if (!document.hidden) sw.getRegistration().then(function (r) { if (r) r.update().catch(function () {}); });
+	});
+})();
+</script>
 	</head>
 	<body>
 		<canvas id="canvas">
@@ -112,7 +144,7 @@ body {
 
 		<script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":45387116,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":46121356,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
