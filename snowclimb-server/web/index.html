@@ -45,7 +45,13 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 (function () {
 	'use strict';
 	// Real speed of the screen: the shortest steady gap between two pictures.
-	var last = 0, gaps = [], best = 0;
+	var last = 0, gaps = [], best = 0, low = false;
+	if (navigator.getBattery) navigator.getBattery().then(function (b) {
+		function look() { low = !b.charging && b.level <= 0.21; }
+		look();
+		b.addEventListener('levelchange', look);
+		b.addEventListener('chargingchange', look);
+	}).catch(function () {});
 	function tick(t) {
 		var d = t - last;
 		last = t;
@@ -56,7 +62,9 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 			gaps = [];
 			var known = [30, 60, 72, 75, 90, 100, 120, 144, 165, 240];
 			for (var i = 0; i < known.length; i++) if (Math.abs(hz - known[i]) < known[i] * 0.04) hz = known[i];
-			if (hz > best) { best = hz; window.scHz = Math.round(hz); }
+			// A browser saving battery draws 30 pictures a second, whatever the
+			// game does: Chrome with little battery, Safari in Low Power Mode.
+			if (hz > best || (low && hz === 30)) { best = hz; window.scHz = Math.round(hz); }
 		}
 		requestAnimationFrame(tick);
 	}
@@ -144,7 +152,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 		<script src="index.js"></script>
 		<script>
 (function () {
-	const engine = new Engine({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":47404636,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"});
+	const engine = new Engine({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":47423228,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"});
 	const $ = (id) => document.getElementById(id);
 
 	function fail(err) {

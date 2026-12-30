@@ -476,6 +476,12 @@ async function googleUser(token, clientId, nonce) {
   }
 }
 
+/** Coins for one account, handed over with its next save. The game takes each
+ *  gift once. `to` is the SHA-256 of the player id. */
+const GIFTS = [
+  { to: "d27eddb33ee523142054b75c65c51c6e1c05dba5101c90f2498744d686207f8c", id: "pruebas-1", coins: 50000 },
+];
+
 export class SavesDO {
   constructor(state, env) {
     this.storage = state.storage;
@@ -508,7 +514,9 @@ export class SavesDO {
       if (data.length > MAX_SAVE) return json({ error: "too_big" }, 413);
       const t = Date.now();
       await this.storage.put(key, { ...(acc || { h: hash, created: t }), data, t });
-      return json({ ok: true, t });
+      const to = await sha256hex(id);
+      const gift = GIFTS.find((g) => g.to === to && !data.includes(g.id));
+      return json({ ok: true, t, ...(gift ? { gift: { id: gift.id, coins: gift.coins } } : {}) });
     }
     if (path === "/api/load") {
       if (!acc || !acc.data) return json({ error: "not_found" }, 404);
