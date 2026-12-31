@@ -259,6 +259,7 @@ export class LobbyDO {
     if (!guest) return;
     room.waiting.delete(id);
     guest.door = null;
+    this.send(room.host, { t: "knock_off", id });
     if (!ok) {
       guest.turnedAway = { code: room.code, at: Date.now() };
       this.send(guest, { t: "error", msg: room.host.name + " no puede abrirte ahora" });
@@ -276,7 +277,6 @@ export class LobbyDO {
     if (!room) return;
     client.room = null;
     room.players = room.players.filter((p) => p !== client);
-    if (room.players.length === 0) { this.rooms.delete(room.code); return; }
     if (room.home && room.host === client) {
       // Nobody stays in a house without its owner.
       this.rooms.delete(room.code);
@@ -292,6 +292,7 @@ export class LobbyDO {
       }
       return;
     }
+    if (room.players.length === 0) { this.rooms.delete(room.code); return; }
     if (room.host === client) {
       const oldDefault = room.name === "Sala de " + client.name;
       room.host = room.players[0];
@@ -502,6 +503,18 @@ b.n{display:block;font-size:46px;letter-spacing:8px;margin:12px}a{display:inline
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'", ...headers } });
 }
 
+/** The way back to the game from the pages of the Google sign-in. Added to the
+ *  home screen of an iPhone, the game does not open them apart: they take its
+ *  place, and there is nothing to close. There, `alone` goes back by itself. */
+function wayBack(alone = false) {
+  const nonce = crypto.randomUUID();
+  return [`<p><a id="back" href="/">Volver al juego</a></p><script nonce="${nonce}">
+(function(){function back(){window.close();setTimeout(function(){location.replace("/")},300)}
+document.getElementById("back").onclick=function(e){e.preventDefault();back()};
+if(${alone}&&(navigator.standalone||matchMedia("(display-mode: standalone),(display-mode: fullscreen)").matches))setTimeout(back,1200)})()</script>`,
+    { "Content-Security-Policy": `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; frame-ancestors 'none'` }];
+}
+
 /** What this server keeps. Update it whenever that changes. */
 const PRIVACY = `<div style="text-align:left"><p>Snow Climb es un juego. Se puede jugar sin cuenta y no lleva anuncios ni programas de seguimiento.</p>
 <p><strong>Qué guardamos.</strong> Tu número de jugador, tu código de recuperación cifrado y tu partida: nombre que elijas en el juego, monedas, récords, ropa y casa.</p>
@@ -535,10 +548,14 @@ async function googleUser(token, clientId, nonce) {
   }
 }
 
-/** Coins for one account, handed over with its next save. The game takes each
- *  gift once. `to` is the SHA-256 of the player id. */
+/** Coins or diamonds for one account, handed over with its next save. The game
+ *  takes each gift once. `to` is the SHA-256 of the player id. Coins and diamonds
+ *  go apart: versions before 1.20.1 would keep the coins and lose the diamonds.
+ *  No id may be part of another one. */
 const GIFTS = [
   { to: "d27eddb33ee523142054b75c65c51c6e1c05dba5101c90f2498744d686207f8c", id: "pruebas-1", coins: 50000 },
+  { to: "3fc3200e127150307d8511b48114f8b64c1c8c121443ff66d769e3b4adb6d49a", id: "regalo-2-monedas", coins: 100000 },
+  { to: "3fc3200e127150307d8511b48114f8b64c1c8c121443ff66d769e3b4adb6d49a", id: "regalo-2-diamantes", gems: 5000 },
 ];
 
 export class SavesDO {
@@ -575,7 +592,7 @@ export class SavesDO {
       await this.storage.put(key, { ...(acc || { h: hash, created: t }), data, t });
       const to = await sha256hex(id);
       const gift = GIFTS.find((g) => g.to === to && !data.includes(g.id));
-      return json({ ok: true, t, ...(gift ? { gift: { id: gift.id, coins: gift.coins } } : {}) });
+      return json({ ok: true, t, ...(gift ? { gift: { id: gift.id, coins: gift.coins || 0, gems: gift.gems || 0 } } : {}) });
     }
     if (path === "/api/load") {
       if (!acc || !acc.data) return json({ error: "not_found" }, 404);
@@ -651,24 +668,29 @@ export class SavesDO {
   googleGo(request) {
     const url = new URL(request.url);
     const k = url.searchParams.get("k") || "";
+    const web = url.searchParams.get("w") === "1";  // the game is a page too, not an app
+    const [way, csp] = web ? wayBack() : ["", {}];
     if (!this.env.GOOGLE_CLIENT_ID || !HEX64.test(k)) return page("Ups", "<p>Este enlace no vale. Vuelve al juego y prueba otra vez.</p>", {}, 400);
     const to = "https://accounts.google.com/o/oauth2/v2/auth?" + new URLSearchParams({
       client_id: this.env.GOOGLE_CLIENT_ID, redirect_uri: url.origin + "/api/google/callback", response_type: "id_token",
       response_mode: "form_post", scope: "openid", state: k, nonce: k, prompt: "select_account" });
-    return page("SNOW CLIMB", `<p>Sigue solo si en <strong>tu</strong> juego ves ahora este número:</p><b class="n">${matchNumber(k)}</b><p><a href="${to.replace(/&/g, "&amp;")}">Entrar con Google</a></p><p>Si no lo ves, cierra esta página: alguien podría querer usar tu cuenta.</p><p>Guardamos solo el número de tu cuenta, cifrado. <a style="all:revert" href="/privacidad">Privacidad</a></p>`,
-      { "Set-Cookie": `g=${k}; Path=/api/google; Max-Age=${GOOGLE_WAIT / 1000}; HttpOnly; Secure; SameSite=None` });
+    return page("SNOW CLIMB", `<p>Sigue solo si en <strong>tu</strong> juego ves ahora este número:</p><b class="n">${matchNumber(k)}</b><p><a href="${to.replace(/&/g, "&amp;")}">Entrar con Google</a></p><p>Si no lo ves, cierra esta página: alguien podría querer usar tu cuenta.</p><p>Guardamos solo el número de tu cuenta, cifrado. <a style="all:revert" href="/privacidad">Privacidad</a></p>${way}`,
+      { ...csp, "Set-Cookie": `g=${k}${web ? ".w" : ""}; Path=/api/google; Max-Age=${GOOGLE_WAIT / 1000}; HttpOnly; Secure; SameSite=None` });
   }
 
   async googleBack(request) {
     const form = new URLSearchParams((await request.text()).slice(0, 8192));
     const k = form.get("state") || "";
-    const same = (request.headers.get("Cookie") || "").split(/;\s*/).includes("g=" + k);
+    const cookies = (request.headers.get("Cookie") || "").split(/;\s*/);
+    const web = cookies.includes(`g=${k}.w`);
+    const same = web || cookies.includes("g=" + k);
+    const [way, csp] = web ? wayBack(true) : ["", {}];
     const sub = HEX64.test(k) && same && this.env.GOOGLE_CLIENT_ID ? await googleUser(form.get("id_token") || "", this.env.GOOGLE_CLIENT_ID, k) : "";
-    if (!sub) return page("No se ha podido entrar", "<p>Vuelve al juego y prueba otra vez.</p>", {}, 400);
+    if (!sub) return page("No se ha podido entrar", "<p>Vuelve al juego y prueba otra vez.</p>" + way, csp, 400);
     const now = Date.now();
     for (const [old, v] of await this.storage.list({ prefix: "goo:" })) if (v.until < now) await this.storage.delete(old);
     await this.storage.put("goo:" + k, { g: await sha256hex("google:" + sub), until: now + GOOGLE_WAIT });
-    return page("¡Listo!", "<p>Ya puedes cerrar esta página y volver al juego.</p>", { "Set-Cookie": "g=; Path=/api/google; Max-Age=0; Secure; SameSite=None" });
+    return page("¡Listo!", "<p>Ya puedes cerrar esta página y volver al juego.</p>" + way, { ...csp, "Set-Cookie": "g=; Path=/api/google; Max-Age=0; Secure; SameSite=None" });
   }
 
   /** Ties an address or Google account (`kind`, hash `mh`) to account `id`,
