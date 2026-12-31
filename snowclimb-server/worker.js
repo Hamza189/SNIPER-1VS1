@@ -201,6 +201,9 @@ export class LobbyDO {
     const r = this.newRoom(client, false, 1, 8, want);
     r.home = msg.home;
     r.owner = client.pid;
+    r.ask = !!msg.ask;          // friends knock first
+    r.guests = new Set();       // let in once: no need to knock again
+    r.waiting = new Map();      // at the door
     r.name = "Casa de " + client.name;
     this.join(client, r);
   }
@@ -232,7 +235,43 @@ export class LobbyDO {
     this.roomChanged(room);
   }
 
+  // The owner of a private house decides who comes in.
+  knock(client, room) {
+    this.stopWaiting(client);
+    if (room.waiting.size >= 8) return this.send(client, { t: "error", msg: "Hay demasiada gente en la puerta" });
+    if (client.turnedAway && client.turnedAway.code === room.code && Date.now() - client.turnedAway.at < 20000)
+      return this.send(client, { t: "error", msg: "Ahora no puede abrirte. Prueba dentro de un rato" });
+    room.waiting.set(client.id, client);
+    client.door = room;
+    this.send(client, { t: "waiting", name: room.name });
+    this.send(room.host, { t: "knock", id: client.id, name: client.name });
+  }
+
+  stopWaiting(client) {
+    const room = client.door;
+    if (!room) return;
+    client.door = null;
+    if (room.waiting.delete(client.id)) this.send(room.host, { t: "knock_off", id: client.id });
+  }
+
+  answer(room, id, ok) {
+    const guest = room.waiting.get(id);
+    if (!guest) return;
+    room.waiting.delete(id);
+    guest.door = null;
+    if (!ok) {
+      guest.turnedAway = { code: room.code, at: Date.now() };
+      this.send(guest, { t: "error", msg: room.host.name + " no puede abrirte ahora" });
+    } else if (room.players.length >= room.max) {
+      this.send(guest, { t: "error", msg: "La casa está llena" });
+    } else {
+      if (guest.pid) room.guests.add(guest.pid);
+      this.join(guest, room);
+    }
+  }
+
   leave(client) {
+    this.stopWaiting(client);
     const room = client.room;
     if (!room) return;
     client.room = null;
@@ -241,6 +280,11 @@ export class LobbyDO {
     if (room.home && room.host === client) {
       // Nobody stays in a house without its owner.
       this.rooms.delete(room.code);
+      for (const p of [...room.waiting.values()]) {
+        p.door = null;
+        this.send(p, { t: "error", msg: client.name + " ha cerrado su casa" });
+      }
+      room.waiting.clear();
       for (const p of room.players) {
         p.room = null;
         this.send(p, { t: "error", msg: client.name + " ha cerrado su casa" });
@@ -306,6 +350,7 @@ export class LobbyDO {
       if (!r) this.send(client, { t: "error", msg: "No existe ninguna sala con el código " + code });
       else if (r.state !== "lobby") this.send(client, { t: "error", msg: "Esa sala ya está en carrera, espera a que termine" });
       else if (r.players.length >= r.max && !r.players.includes(client)) this.send(client, { t: "error", msg: "La sala está llena" });
+      else if (r.home && r.ask && !r.players.includes(client) && !(client.pid && r.guests.has(client.pid))) this.knock(client, r);
       else this.join(client, r);
     } else if (t === "quick") {
       const world = msg.world;
@@ -326,6 +371,20 @@ export class LobbyDO {
       if (room.home && room.host === client && HOME_RE.test(String(msg.home))) {
         room.home = msg.home;
         this.broadcast(room, { t: "home", home: room.home }, client);
+      }
+    } else if (room.home && room.host === client && t === "let") {
+      this.answer(room, parseInt(msg.id, 10), !!msg.ok);
+    } else if (room.home && room.host === client && t === "home_ask") {
+      room.ask = !!msg.ask;
+      if (!room.ask) for (const id of [...room.waiting.keys()]) this.answer(room, id, true);
+    } else if (room.home && room.host === client && t === "kick") {
+      const p = room.players.find((q) => q.id === parseInt(msg.id, 10) && q !== client);
+      if (p) {
+        room.guests.delete(p.pid);
+        p.turnedAway = { code: room.code, at: Date.now() };
+        this.leave(p);
+        this.send(p, { t: "error", msg: client.name + " te ha pedido que salgas" });
+        this.send(p, { t: "room", room: null });
       }
     } else if (room.home && t !== "state" && t !== "ping") {
       // The rest is for races.
@@ -361,7 +420,7 @@ export class LobbyDO {
       if (client.tokens < 1) return;
       client.tokens -= 1;
       const out = { t: "state", id: client.id };
-      for (const k of ["p", "y", "h", "v", "f", "s", "d", "c"]) if (k in msg) out[k] = msg[k];
+      for (const k of ["p", "y", "h", "v", "f", "s", "d", "c", "b"]) if (k in msg) out[k] = msg[k];
       this.broadcast(room, out, client);
     } else if (t === "finish") {
       if (room.state === "race" && !room.finished.has(client.id)) {
