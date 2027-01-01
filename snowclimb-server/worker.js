@@ -157,6 +157,22 @@ function cleanNotes(o) {
   }
   return out;
 }
+/** On the islands: not in a race, nor in the house of somebody else. */
+const onIsles = (c) => !c.room || (c.room.home && c.room.host === c);
+
+/** The neighbourhood an open island is in, while its owner is there: {h, isle}. */
+const hoodOf = (room) => (room.home && room.host.hood) || null;
+
+/** Does `f` have an island in the neighbourhood where `c` is now? */
+const neighbour = (f, c) => !!(f && c.f !== f && c.hood && onIsles(c) && c.hood.h.isles.some((s) => s.f === f));
+
+/** The island this one is standing on. */
+function whereOn(c) {
+  const { h, isle } = c.hood;
+  const on = h.isles.find((s) => s.n === c.on);
+  return (on || isle).n;
+}
+
 function cleanOutfit(o) {
   const out = {};
   if (!o || typeof o !== "object") return out;
@@ -227,7 +243,9 @@ export class LobbyDO {
   }
 
   info(room) {
+    const at = hoodOf(room);
     return {
+      ...(at ? { isle: at.isle.n, near: this.near(room) } : {}),
       code: room.code, name: room.name, public: room.public, world: room.world, host: room.host.id,
       state: room.state, max: room.max, home: !!room.home, by: room.by ? room.by.id : 0,
       players: room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, outfit: p.outfit, ready: p.ready, f: p.f, may: this.mayHere(p, room) })),
@@ -246,6 +264,7 @@ export class LobbyDO {
     if (room.by && (room.by.room !== room || !this.mayHere(room.by, room))) room.by = null;
     this.broadcast(room, { t: "room", room: this.info(room) });
     for (const p of room.players) this.moved(p);
+    if (hoodOf(room)) this.hoodWho(hoodOf(room).h, room); // the neighbours see who has come
   }
 
   // A house: the plan is a short text that only the owner changes. Its code is
@@ -448,16 +467,38 @@ export class LobbyDO {
   whoFor(h, me) {
     return h.isles.map((s) => {
       const c = h.live.get(s.n);
-      const there = c && !c.room;
+      const there = c && onIsles(c);
       return { n: s.n, f: s.f || "", name: s.name, on: !!c, id: there ? c.id : 0, color: COLORS[(s.n - 1) % COLORS.length], outfit: there ? c.outfit : {},
         tie: me.ties[s.n] || TIES[0], may: s.ties[me.n] === MAY_BUILD, by: h.by.has(s.n) ? h.by.get(s.n).hood.isle.n : 0 };
     });
   }
 
-  hoodWho(h) {
+  // An island is one place, however one gets there: over a bridge, or through its
+  // open door from outside the neighbourhood. Here are the second ones, with the
+  // island they have come to.
+  guestsOf(h) {
+    const out = [];
+    for (const [n, c] of h.live) if (c.room && onIsles(c)) for (const p of c.room.players) if (p !== c) out.push({ n, c: p });
+    return out;
+  }
+
+  whoIsHere(n, c) { return { n, id: c.id, name: c.name, f: c.f, color: COLORS[(n - 1) % COLORS.length], outfit: c.outfit }; }
+
+  // For whoever is in an open island: the people of the neighbourhood who have
+  // not come through that door.
+  near(room) {
+    const { h } = hoodOf(room);
+    const all = [...h.live].filter(([, c]) => onIsles(c)).map(([n, c]) => ({ n, c })).concat(this.guestsOf(h));
+    return all.filter((p) => p.c.room !== room).map((p) => this.whoIsHere(p.n, p.c));
+  }
+
+  // `told`: the open island that already knows.
+  hoodWho(h, told = null) {
+    const guests = this.guestsOf(h).map((p) => this.whoIsHere(p.n, p.c));
     for (const [n, c] of h.live) {
       const me = h.isles.find((s) => s.n === n);
-      if (me) this.send(c, { t: "hood_who", code: h.code, boss: h.boss, isles: this.whoFor(h, me) });
+      if (me) this.send(c, { t: "hood_who", code: h.code, boss: h.boss, isles: this.whoFor(h, me), guests });
+      if (c.room && c.room !== told && onIsles(c)) this.broadcast(c.room, { t: "room", room: this.info(c.room) });
     }
   }
 
@@ -466,7 +507,7 @@ export class LobbyDO {
   tellHood(client, no = 0) {
     const { h, isle } = client.hood;
     const who = this.whoFor(h, isle);
-    this.send(client, { t: "hood", id: h.id, code: h.code, boss: h.boss, me: isle.n, no,
+    this.send(client, { t: "hood", id: h.id, code: h.code, boss: h.boss, me: isle.n, no, guests: this.guestsOf(h).map((p) => this.whoIsHere(p.n, p.c)),
       isles: h.isles.map((s, i) => ({ ...who[i], home: s.home, notes: s.notes, rev: s.rev })) });
   }
 
@@ -478,6 +519,8 @@ export class LobbyDO {
     if (client.hood && client.hood.isle !== isle) this.leaveHood(client);
     const before = h.live.get(isle.n);
     client.hood = { h, isle };
+    client.on = 0;
+    client.has = h.id; // the neighbourhood that the game of this player has
     h.live.set(isle.n, client); // before the other one leaves: an empty hood is put away
     this.hoods.set(h.id, Promise.resolve(h));
     if (before && before !== client) { // the same island on another screen
@@ -485,12 +528,17 @@ export class LobbyDO {
       this.hoodNo(before, "Has entrado en el barrio desde otro aparato");
     }
     if (client.name) isle.name = client.name;
+    const news = client.f && isle.f !== client.f;
     if (client.f) isle.f = client.f;
     for (const c of h.live.values()) this.sameTies(c);
     this.tellHood(client);
     this.hoodWho(h);
     this.moved(client);
+    if (news) this.allMoved(h);
   }
+
+  /** Who is a neighbour has changed, and with it who can go where. */
+  allMoved(h) { for (const c of h.live.values()) this.moved(c, true); }
 
   /** What I call somebody is the same here and among my friends. */
   sameTies(client) {
@@ -521,6 +569,7 @@ export class LobbyDO {
     client.hood = null;
     if (h.live.get(isle.n) === client) h.live.delete(isle.n);
     this.moved(client);
+    if (client.room && onIsles(client)) this.broadcast(client.room, { t: "room", room: this.info(client.room) });
     if (h.live.size) return this.hoodWho(h);
     this.hoods.delete(h.id);
     if (h.timer) this.keepHood(h);
@@ -560,6 +609,7 @@ export class LobbyDO {
         if ((client.tries || 0) >= 20) return this.hoodNo(client, "Demasiados intentos. Prueba más tarde");
         const id = CODE_RE.test(code) ? await this.store.get("hoodcode:" + code) : null;
         const h = id ? await this.hood(id) : null;
+        if (!h && this.rooms.has(code)) return this.send(client, { t: "hood_no", msg: "Ese código no es de un barrio: escríbelo en «Salas»", gone: false, room: code });
         if (!h) { client.tries = (client.tries || 0) + 1; return this.hoodNo(client, "No existe ningún barrio con el código " + code.slice(0, 8)); }
         let isle = h.isles.find((s) => s.hash === hash);
         if (!isle) {
@@ -584,18 +634,23 @@ export class LobbyDO {
     const other = h.isles.find((s) => s.n === parseInt(msg.n, 10));
     if (what === "off") {
       this.leaveHood(client);
+    } else if (what === "at") {
+      if (other) client.on = other.n;
     } else if (what === "quit") {
       this.moveOut(h, isle);
       await this.keepHood(h);
       this.leaveHood(client);
+      client.has = "";
       for (const c of h.live.values()) this.tellHood(c);
+      this.allMoved(h);
     } else if (what === "kick" && h.boss === isle.n && other && other !== isle) {
       const c = h.live.get(other.n);
       this.moveOut(h, other);
       await this.newHoodCode(h); // the old one would let them in again
       await this.keepHood(h);
-      if (c) { this.leaveHood(c); this.hoodNo(c, client.name + " ha quitado tu isla del barrio", true); }
+      if (c) { this.leaveHood(c); c.has = ""; this.hoodNo(c, client.name + " ha quitado tu isla del barrio", true); }
       for (const k of h.live.values()) this.tellHood(k);
+      this.allMoved(h);
     } else if (what === "code" && h.boss === isle.n) {
       await this.newHoodCode(h);
       await this.keepHood(h);
@@ -681,7 +736,14 @@ export class LobbyDO {
     if (p.seen !== today()) { p.seen = today(); if (p.name || p.pals.length) await this.keepPal(f, p); }
     if (p.name) client.name = p.name;
     this.send(client, { t: "me", f, name: p.name, taken });
-    if (client.hood) { client.hood.isle.f = f; this.sameTies(client); this.renamed(client); }
+    if (client.hood) {
+      const { h, isle } = client.hood;
+      const news = isle.f !== f;
+      isle.f = f;
+      this.sameTies(client);
+      this.renamed(client);
+      if (news) this.allMoved(h);
+    }
     if (client.room) this.roomChanged(client.room);
     await this.tellPals(client);
     this.moved(client, true);
@@ -733,22 +795,23 @@ export class LobbyDO {
     this.moved(client, true);
   }
 
-  /** Where somebody is, as far as their friends may know: never the code. */
-  whereIs(c) {
+  /** Where somebody is, as far as a friend may know: never the code. `go`: there
+      is a way there, even if it is by asking. `near`: the friend, `f`, is a neighbour. */
+  whereIs(c, f = "") {
     const r = c.room;
-    if (r && r.home) return { w: "casa", of: r.host === c ? "" : r.host.name, go: r.host === c && r.players.length < r.max };
+    const near = neighbour(f, c);
+    if (r && r.home) return { w: "casa", of: r.host === c ? "" : r.host.name, go: near || (r.host === c && r.players.length < r.max), near };
     if (r) return { w: r.state === "race" ? "carrera" : r.public ? "sala" : "privada", world: r.world, n: r.players.length, max: r.max, go: r.public && r.state === "lobby" && r.players.length < r.max };
-    return { w: c.hood ? "barrio" : "", go: false };
+    return { w: c.hood ? "barrio" : "", go: true, near };
   }
 
   moved(client, anyway = false) {
     const p = this.known(client.f);
     if (!p || this.online.get(client.f) !== client) return;
-    const at = this.whereIs(client);
-    const text = JSON.stringify(at);
+    const text = JSON.stringify(this.whereIs(client));
     if (text === client.at && !anyway) return;
     client.at = text;
-    for (const o of p.pals) { const c = this.online.get(o); if (c) this.send(c, { t: "friend", f: client.f, name: p.name, on: true, at }); }
+    for (const o of p.pals) { const c = this.online.get(o); if (c) this.send(c, { t: "friend", f: client.f, name: p.name, on: true, at: this.whereIs(client, o) }); }
   }
 
   async tellPals(client) {
@@ -758,7 +821,7 @@ export class LobbyDO {
     const short = (f) => ({ f, name: (this.known(f) || {}).name || "Gatito" });
     this.send(client, { t: "friends", asks: p.asks.map(short), sent: p.sent.map(short), list: p.pals.map((f) => {
       const c = this.online.get(f);
-      return { ...short(f), tie: p.ties[f] || "amistad", may: ((this.known(f) || { ties: {} }).ties[client.f]) === MAY_BUILD, on: !!c, at: c ? this.whereIs(c) : {} };
+      return { ...short(f), tie: p.ties[f] || "amistad", may: ((this.known(f) || { ties: {} }).ties[client.f]) === MAY_BUILD, on: !!c, at: c ? this.whereIs(c, client.f) : {} };
     }) });
   }
 
@@ -839,14 +902,18 @@ export class LobbyDO {
     } else if (!there) {
       say(`${o.name} no está conectado ahora`);
     } else if (what === "go") {
-      const at = this.whereIs(there);
-      if (!at.go) return say(`Ahora no puedes entrar donde está ${o.name}`);
-      this.enter(client, there.room);
-    } else if (what === "invite") {
+      const n = this.bridge(client, there);
+      if (n) return this.send(client, { t: "over", n });
+      if (!this.whereIs(there).go) return say(`Ahora no puedes entrar donde está ${o.name}`);
+      if (there.room) return this.enter(client, there.room);
+      // The door is closed, or nobody is at home: they are asked.
       const last = (client.invited ||= new Map());
-      const which = to + (msg.to === "barrio" ? " b" : "");
-      if (Date.now() - (last.get(which) || 0) < 4000) return say(`${o.name} ya tiene tu invitación`, true);
-      last.set(which, Date.now());
+      if (Date.now() - (last.get(to + " c") || 0) > 4000) this.send(there, { t: "call", f, name: p.name });
+      last.set(to + " c", Date.now());
+      say(`Se lo he dicho a ${o.name}: en cuanto te abra, irás`, true);
+    } else if (what === "invite") {
+      const over = msg.to === "barrio" ? 0 : this.bridge(there, client); // no door between neighbours
+      if (!over && !msg.to && !client.room) return this.send(client, { t: "door", f: to }); // it has to be open first
       const r = client.room;
       const inv = { t: "invite", f, name: p.name };
       if (msg.to === "barrio") {
@@ -855,12 +922,25 @@ export class LobbyDO {
         if (h.isles.some((s) => s.f === to)) return say(`${o.name} ya está en tu barrio`);
         if (h.isles.length >= MAX_ISLES) return say("El barrio está lleno");
         Object.assign(inv, { what: "barrio", code: h.code });
+      } else if (over) {
+        Object.assign(inv, { what: "barrio", code: client.hood.h.code, n: over });
       } else {
         if (!r || r.state !== "lobby" || (r.home && r.host !== client)) return say("Ahora no puedes invitar");
         if (r.players.length >= r.max) return say(r.home ? "La casa está llena" : "La sala está llena");
         if (r.home && there.pid) r.guests.add(there.pid);
         Object.assign(inv, { what: r.home ? "casa" : "sala", code: r.code, world: r.world });
       }
+      // Not twice to the same place; if the island was closed and opened again, it is another one.
+      const last = (client.invited ||= new Map());
+      const place = inv.what === "barrio" ? client.hood.h : r;
+      const before = last.get(to);
+      const now = Date.now();
+      if (before && before.place === place && before.what === inv.what && now - before.at < 4000) return say(`${o.name} ya tiene tu invitación`, true);
+      client.calls = Math.min(6, (client.calls ?? 6) + (now - (client.called || now)) / 2000);
+      client.called = now;
+      if (client.calls < 1) return say("Demasiadas invitaciones seguidas: espera un momento");
+      client.calls -= 1;
+      last.set(to, { at: now, place, what: inv.what });
       this.send(there, inv);
       say(`Invitación enviada a ${o.name}`, true);
     }
@@ -870,10 +950,23 @@ export class LobbyDO {
   //
   // Only on the islands, where nobody comes without the code of a friend.
 
-  /** Whoever is with this one on an island. */
+  /** Whoever is with this one on an island, or on those around it. */
   company(client) {
-    if (client.room) return client.room.home ? client.room.players.filter((c) => c !== client) : [];
-    return client.hood ? [...client.hood.h.live.values()].filter((c) => c !== client && !c.room) : [];
+    const r = client.room;
+    const at = r ? hoodOf(r) : client.hood;
+    const all = new Set(r && r.home ? r.players : []);
+    if (at) {
+      for (const c of at.h.live.values()) if (onIsles(c)) all.add(c);
+      for (const p of this.guestsOf(at.h)) all.add(p.c);
+    }
+    all.delete(client);
+    return [...all];
+  }
+
+  /** The island where a neighbour is now: to go there over the bridges (0 = it is
+      not one, or the game of this player does not have that neighbourhood). */
+  bridge(client, there) {
+    return neighbour(client.f, there) && client.has === there.hood.h.id ? whereOn(there) : 0;
   }
 
   chat(client, msg) {
@@ -903,7 +996,7 @@ export class LobbyDO {
   enter(client, r) {
     if (r.state !== "lobby") this.send(client, { t: "error", msg: "Esa sala ya está en carrera, espera a que termine" });
     else if (r.players.length >= r.max && !r.players.includes(client)) this.send(client, { t: "error", msg: "La sala está llena" });
-    else if (r.home && r.ask && !r.players.includes(client) && !(client.pid && r.guests.has(client.pid)) && !this.mayHere(client, r)) this.knock(client, r);
+    else if (r.home && r.ask && !r.players.includes(client) && !(client.pid && r.guests.has(client.pid)) && !this.mayHere(client, r) && !neighbour(client.f, r.host)) this.knock(client, r);
     else this.join(client, r);
   }
 
@@ -916,6 +1009,7 @@ export class LobbyDO {
       if (name && !(p && p.name)) client.name = name;
       client.outfit = cleanOutfit(msg.outfit);
       if (PID_RE.test(String(msg.pid || ""))) client.pid = msg.pid;
+      if (msg.hood !== undefined) client.has = String(msg.hood).slice(0, 40);
       this.send(client, { t: "welcome", id: client.id, name: client.name });
       if (room) this.roomChanged(room);
       if (client.hood) this.renamed(client);
@@ -943,8 +1037,16 @@ export class LobbyDO {
     } else if (t === "join") {
       const code = String(msg.code || "").trim().toUpperCase();
       const r = this.rooms.get(code);
-      if (!r) this.send(client, { t: "error", msg: "No existe ninguna sala con el código " + code });
-      else this.enter(client, r);
+      const n = r && r.home ? this.bridge(client, r.host) : 0;
+      if (n) return this.send(client, { t: "over", n });
+      if (r) return this.enter(client, r);
+      const no = () => this.send(client, { t: "error", msg: "No existe ninguna sala con el código " + code });
+      if (!CODE_RE.test(code) || (client.tries || 0) >= 20) return no();
+      this.store.get("hoodcode:" + code).then((id) => {
+        if (id) return this.send(client, { t: "error", msg: "Ese código es de un barrio: escríbelo en «Vecinos»", hood: code });
+        client.tries = (client.tries || 0) + 1;
+        no();
+      });
     } else if (t === "quick") {
       const world = msg.world;
       const open = this.openRooms().filter((r) => world == null || r.world === clampWorld(world));
@@ -958,9 +1060,15 @@ export class LobbyDO {
     } else if (t === "leave") {
       this.leave(client);
       this.send(client, { t: "room", room: null });
-    } else if (!room && client.hood && t === "state") {
+    } else if (t === "state" && (room ? room.home : client.hood)) {
       const out = this.stateOf(client, msg);
-      if (out) for (const c of client.hood.h.live.values()) if (c !== client && !c.room) this.send(c, out);
+      if (!out) return;
+      // Everybody tells where it is from the middle of an island, and which one.
+      const at = room ? hoodOf(room) : client.hood;
+      if (at && (!out.i || (room && room.host !== client))) out.i = at.isle.n;
+      client.on = out.i;
+      const data = JSON.stringify(out);
+      for (const c of this.company(client)) { try { c.ws.send(data); } catch (e) { /* closed */ } }
     } else if (!room) {
       this.send(client, { t: "error", msg: "No estás en ninguna sala" });
     } else if (t === "home") {
@@ -1017,7 +1125,7 @@ export class LobbyDO {
         this.broadcast(room, { t: "start", world: room.world, countdown: 3 });
       }
     } else if (t === "state") {
-      if (room.state !== "race" && !room.home) return;
+      if (room.state !== "race") return;
       const out = this.stateOf(client, msg);
       if (out) this.broadcast(room, out, client);
     } else if (t === "finish") {
