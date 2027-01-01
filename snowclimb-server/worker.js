@@ -26,8 +26,11 @@ const WORLDS = 16;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
 // Plan of a house (scripts/home/home_layout.gd): level, ground and 4 characters per piece.
-const HOME_RE = /^[1-5][0-4]([A-Za-z0-9_-]{4}){0,240}$/;
-const MAX_MSG = 2048;
+const HOME_RE = /^[1-8][0-4]([A-Za-z0-9_-]{4}){0,360}$/;
+// Messages on its giant hearts: "heart x z turn" -> text (HomeWorld.names()).
+const NOTE_RE = /^heart -?\d{1,2} -?\d{1,2} [0-3]( \d{1,2})?$/;
+const MAX_NOTES = 8;
+const MAX_MSG = 4096;
 const STATE_RATE = 30;
 const STATE_BURST = 8;
 const COLORS = ["#ff6b8b", "#5aa0ff", "#ffd23f", "#5ad17a", "#b07cff", "#ff9a3d", "#45d4d4", "#ff5ad1"];
@@ -121,6 +124,15 @@ export default {
 
 const clampWorld = (w) => { const n = parseInt(w, 10); return Number.isFinite(n) ? Math.max(1, Math.min(WORLDS, n)) : 1; };
 const cleanName = (n) => typeof n === "string" ? n.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 24) : "";
+function cleanNotes(o) {
+  const out = {};
+  if (!o || typeof o !== "object") return out;
+  for (const k of Object.keys(o).slice(0, MAX_NOTES)) {
+    const text = typeof o[k] === "string" ? [...o[k].replace(/[\u0000-\u001f\u007f]/g, "").trim()].slice(0, 40).join("") : "";
+    if (NOTE_RE.test(k) && text) out[k] = text;
+  }
+  return out;
+}
 function cleanOutfit(o) {
   const out = {};
   if (!o || typeof o !== "object") return out;
@@ -200,6 +212,7 @@ export class LobbyDO {
     if (old && old.home && client.pid && old.owner === client.pid) this.leave(old.host);
     const r = this.newRoom(client, false, 1, 8, want);
     r.home = msg.home;
+    r.notes = cleanNotes(msg.notes);
     r.owner = client.pid;
     r.ask = !!msg.ask;          // friends knock first
     r.guests = new Set();       // let in once: no need to knock again
@@ -230,7 +243,7 @@ export class LobbyDO {
     client.room = room;
     client.ready = false;
     client.color = this.freeColor(room);
-    if (room.home) this.send(client, { t: "home", home: room.home });
+    if (room.home) this.send(client, { t: "home", home: room.home, notes: room.notes });
     room.players.push(client);
     this.roomChanged(room);
   }
@@ -371,7 +384,8 @@ export class LobbyDO {
     } else if (t === "home") {
       if (room.home && room.host === client && HOME_RE.test(String(msg.home))) {
         room.home = msg.home;
-        this.broadcast(room, { t: "home", home: room.home }, client);
+        room.notes = cleanNotes(msg.notes);
+        this.broadcast(room, { t: "home", home: room.home, notes: room.notes }, client);
       }
     } else if (room.home && room.host === client && t === "let") {
       this.answer(room, parseInt(msg.id, 10), !!msg.ok);
