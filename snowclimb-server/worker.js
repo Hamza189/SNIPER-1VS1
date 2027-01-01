@@ -28,8 +28,15 @@ const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
 // Plan of a house (scripts/home/home_layout.gd): level, ground and 4 characters per piece.
 const HOME_RE = /^[1-8][0-4]([A-Za-z0-9_-]{4}){0,360}$/;
 // Messages on its giant hearts: "heart x z turn" -> text (HomeWorld.names()).
-const NOTE_RE = /^heart -?\d{1,2} -?\d{1,2} [0-3]( \d{1,2})?$/;
-const MAX_NOTES = 8;
+const NOTE_RE = /^heart -?\d{1,2} -?\d{1,2} [0-3]( \d{1,2})?( b)?$/; // b = on its back
+const MAX_NOTES = 16;
+// Neighbourhoods: islands of friends round ours, kept here even with nobody
+// connected. What I call a neighbour says what they may do on my island.
+const MAX_ISLES = 10;
+const TIES = ["vecino", "amistad", "mejor", "familia", "pareja"];
+const MAY_BUILD = "pareja"; // one at most for each island
+const KEY_RE = /^[0-9a-f]{32}$/;
+const HOOD_RE = /^[0-9a-f]{20}$/;
 const MAX_MSG = 4096;
 const STATE_RATE = 30;
 const STATE_BURST = 8;
@@ -145,6 +152,8 @@ function cleanOutfit(o) {
 
 export class LobbyDO {
   constructor(state, env) {
+    this.store = state.storage;
+    this.hoods = new Map(); // the ones with somebody in them: id -> Promise of the hood
     this.clients = new Set();
     this.rooms = new Map();
     this.nextId = 1;
@@ -173,6 +182,7 @@ export class LobbyDO {
     const gone = () => {
       if (!this.clients.has(client)) return;
       this.leave(client);
+      this.leaveHood(client);
       this.clients.delete(client);
       if (this.clients.size === 0 && this.timer) { clearInterval(this.timer); this.timer = null; }
     };
@@ -243,6 +253,7 @@ export class LobbyDO {
     client.room = room;
     client.ready = false;
     client.color = this.freeColor(room);
+    if (client.hood) this.hoodWho(client.hood.h); // not among the islands for now
     if (room.home) this.send(client, { t: "home", home: room.home, notes: room.notes });
     room.players.push(client);
     this.roomChanged(room);
@@ -290,6 +301,7 @@ export class LobbyDO {
     if (!room) return;
     client.room = null;
     room.players = room.players.filter((p) => p !== client);
+    if (client.hood) this.hoodWho(client.hood.h);
     if (room.home && room.host === client) {
       // Nobody stays in a house without its owner.
       this.rooms.delete(room.code);
@@ -338,6 +350,228 @@ export class LobbyDO {
     return [...this.rooms.values()].filter((r) => !r.home && r.public && r.state === "lobby" && r.players.length < r.max);
   }
 
+  // What the others are told about where somebody is, or null if it is too soon.
+  // Token bucket: STATE_RATE per second on average, but a burst of updates that
+  // waited in a phone's network queue is not dropped.
+  stateOf(client, msg) {
+    const now = Date.now();
+    client.tokens = Math.min(STATE_BURST, (client.tokens ?? STATE_BURST) + (now - (client.lastState || now)) * STATE_RATE / 1000);
+    client.lastState = now;
+    if (client.tokens < 1) return null;
+    client.tokens -= 1;
+    const out = { t: "state", id: client.id };
+    for (const k of ["p", "y", "h", "v", "f", "s", "d", "c", "b", "i"]) if (k in msg) out[k] = msg[k];
+    return out;
+  }
+
+  // -------------------------------------------------------------- neighbourhoods
+  //
+  // A hood: {id, code, boss, next, isles: [{n, hash, name, home, notes, rev, ties}]}
+  // and, while somebody is there, live: n -> client and by: n -> client building
+  // on that island. A member is whoever has the key of an island; only its
+  // SHA-256 is kept. `n` is how the neighbours know each other.
+
+  hood(id) {
+    if (!this.hoods.has(id)) {
+      this.hoods.set(id, this.store.get("hood:" + id).then((h) => {
+        if (!h) { this.hoods.delete(id); return null; }
+        return { ...h, live: new Map(), by: new Map() };
+      }));
+    }
+    return this.hoods.get(id);
+  }
+
+  async keepHood(h) {
+    clearTimeout(h.timer);
+    h.timer = null;
+    const { id, code, boss, next, isles } = h;
+    if (isles.length) await this.store.put("hood:" + id, { id, code, boss, next, isles });
+    else await this.store.delete(["hood:" + id, "hoodcode:" + code]);
+  }
+
+  // Every piece that is placed arrives on its own: written together.
+  keepSoon(h) { if (!h.timer) h.timer = setTimeout(() => this.keepHood(h), 1500); }
+
+  async newHoodCode(h) {
+    const old = h.code;
+    let code;
+    do {
+      const r = crypto.getRandomValues(new Uint8Array(5));
+      code = [...r].map((b) => CODE_CHARS[b % CODE_CHARS.length]).join("");
+    } while (await this.store.get("hoodcode:" + code));
+    await this.store.put("hoodcode:" + code, h.id);
+    if (old) await this.store.delete("hoodcode:" + old);
+    h.code = code;
+  }
+
+  // Who is who, as isle `me` may know it: what it calls each one, and whether
+  // that one lets it build.
+  whoFor(h, me) {
+    return h.isles.map((s) => {
+      const c = h.live.get(s.n);
+      const there = c && !c.room;
+      return { n: s.n, name: s.name, on: !!c, id: there ? c.id : 0, color: COLORS[(s.n - 1) % COLORS.length], outfit: there ? c.outfit : {},
+        tie: me.ties[s.n] || TIES[0], may: s.ties[me.n] === MAY_BUILD, by: h.by.has(s.n) ? h.by.get(s.n).hood.isle.n : 0 };
+    });
+  }
+
+  hoodWho(h) {
+    for (const [n, c] of h.live) {
+      const me = h.isles.find((s) => s.n === n);
+      if (me) this.send(c, { t: "hood_who", code: h.code, boss: h.boss, isles: this.whoFor(h, me) });
+    }
+  }
+
+  // `no`: the island whose change we have just turned down, so that the game
+  // does not wait for it any longer.
+  tellHood(client, no = 0) {
+    const { h, isle } = client.hood;
+    const who = this.whoFor(h, isle);
+    this.send(client, { t: "hood", id: h.id, code: h.code, boss: h.boss, me: isle.n, no,
+      isles: h.isles.map((s, i) => ({ ...who[i], home: s.home, notes: s.notes, rev: s.rev })) });
+  }
+
+  // `gone`: that island is no longer there, so the game can forget it.
+  hoodNo(client, why, gone = false) { this.send(client, { t: "hood_no", msg: why, gone }); }
+
+  settle(client, h, isle) {
+    if (!this.clients.has(client)) return; // gone while we were looking it up
+    if (client.hood && client.hood.isle !== isle) this.leaveHood(client);
+    const before = h.live.get(isle.n);
+    client.hood = { h, isle };
+    h.live.set(isle.n, client); // before the other one leaves: an empty hood is put away
+    this.hoods.set(h.id, Promise.resolve(h));
+    if (before && before !== client) { // the same island on another screen
+      this.leaveHood(before);
+      this.hoodNo(before, "Has entrado en el barrio desde otro aparato");
+    }
+    if (client.name) isle.name = client.name;
+    this.tellHood(client);
+    this.hoodWho(h);
+  }
+
+  leaveHood(client) {
+    if (!client.hood) return;
+    const { h, isle } = client.hood;
+    for (const [n, c] of [...h.by]) if (c === client) h.by.delete(n);
+    client.hood = null;
+    if (h.live.get(isle.n) === client) h.live.delete(isle.n);
+    if (h.live.size) return this.hoodWho(h);
+    this.hoods.delete(h.id);
+    if (h.timer) this.keepHood(h);
+  }
+
+  renamed(client) {
+    const { h, isle } = client.hood;
+    if (isle.name !== client.name) { isle.name = client.name; this.keepSoon(h); }
+    this.hoodWho(h);
+  }
+
+  moveOut(h, isle) {
+    h.isles = h.isles.filter((s) => s !== isle);
+    for (const s of h.isles) delete s.ties[isle.n];
+    h.by.delete(isle.n);
+    if (h.boss === isle.n && h.isles.length) h.boss = h.isles[0].n; // the one who has been there longest
+  }
+
+  async hoodSays(client, msg) {
+    const what = msg.do;
+    if (what === "make" || what === "join" || what === "enter") {
+      if (!KEY_RE.test(String(msg.key || ""))) return;
+      const hash = await sha256hex(msg.key);
+      const newIsle = (n) => ({ n, hash, name: client.name, home: msg.home, notes: cleanNotes(msg.notes), rev: 1, ties: {} });
+      if (what === "make") {
+        client.made = (client.made || 0) + 1;
+        if (!HOME_RE.test(String(msg.home)) || client.made > 3) return this.hoodNo(client, "Ahora no se puede crear otro barrio. Prueba más tarde");
+        const id = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => b.toString(16).padStart(2, "0")).join("");
+        const h = { id, code: "", boss: 1, next: 2, isles: [newIsle(1)], live: new Map(), by: new Map() };
+        await this.newHoodCode(h);
+        await this.keepHood(h);
+        this.hoods.set(id, Promise.resolve(h));
+        return this.settle(client, h, h.isles[0]);
+      }
+      if (what === "join") {
+        const code = String(msg.code || "").trim().toUpperCase();
+        if ((client.tries || 0) >= 20) return this.hoodNo(client, "Demasiados intentos. Prueba más tarde");
+        const id = CODE_RE.test(code) ? await this.store.get("hoodcode:" + code) : null;
+        const h = id ? await this.hood(id) : null;
+        if (!h) { client.tries = (client.tries || 0) + 1; return this.hoodNo(client, "No existe ningún barrio con el código " + code.slice(0, 8)); }
+        let isle = h.isles.find((s) => s.hash === hash);
+        if (!isle) {
+          if (!HOME_RE.test(String(msg.home))) return;
+          if (h.isles.length >= MAX_ISLES) return this.hoodNo(client, `Ese barrio está lleno: caben ${MAX_ISLES} islas`);
+          isle = newIsle(h.next++);
+          h.isles.push(isle);
+          await this.keepHood(h);
+          for (const c of h.live.values()) this.tellHood(c);
+        }
+        return this.settle(client, h, isle);
+      }
+      const h = HOOD_RE.test(String(msg.id || "")) ? await this.hood(msg.id) : null;
+      const isle = h && h.isles.find((s) => s.hash === hash);
+      if (!isle) return this.hoodNo(client, "Tu isla ya no está en ese barrio", true);
+      // What was built without a connection, unless somebody else has built since.
+      if (msg.home !== undefined && HOME_RE.test(String(msg.home)) && parseInt(msg.rev, 10) === isle.rev && !h.by.has(isle.n)) this.rebuilt(h, isle, msg, client, isle.n);
+      return this.settle(client, h, isle);
+    }
+    if (!client.hood) return;
+    const { h, isle } = client.hood;
+    const other = h.isles.find((s) => s.n === parseInt(msg.n, 10));
+    if (what === "off") {
+      this.leaveHood(client);
+    } else if (what === "quit") {
+      this.moveOut(h, isle);
+      await this.keepHood(h);
+      this.leaveHood(client);
+      for (const c of h.live.values()) this.tellHood(c);
+    } else if (what === "kick" && h.boss === isle.n && other && other !== isle) {
+      const c = h.live.get(other.n);
+      this.moveOut(h, other);
+      await this.newHoodCode(h); // the old one would let them in again
+      await this.keepHood(h);
+      if (c) { this.leaveHood(c); this.hoodNo(c, client.name + " ha quitado tu isla del barrio", true); }
+      for (const k of h.live.values()) this.tellHood(k);
+    } else if (what === "code" && h.boss === isle.n) {
+      await this.newHoodCode(h);
+      await this.keepHood(h);
+      this.hoodWho(h);
+    } else if (what === "tie" && other && other !== isle && TIES.includes(msg.tie)) {
+      if (msg.tie === MAY_BUILD) for (const k of Object.keys(isle.ties)) if (isle.ties[k] === MAY_BUILD) isle.ties[k] = "amistad";
+      isle.ties[other.n] = msg.tie;
+      const c = h.by.get(isle.n);
+      if (c && c !== client && isle.ties[c.hood.isle.n] !== MAY_BUILD) h.by.delete(isle.n);
+      this.keepSoon(h);
+      this.hoodWho(h);
+    } else if (what === "build" && other) {
+      const c = h.by.get(other.n);
+      if (!msg.on) { if (c === client) { h.by.delete(other.n); this.hoodWho(h); } return; }
+      if (!this.mayBuild(other, isle)) return this.tellHood(client);
+      if (c && c !== client) {
+        this.hoodNo(client, c.name + " está construyendo ahí ahora mismo");
+        return this.tellHood(client);
+      }
+      h.by.set(other.n, client);
+      this.hoodWho(h);
+    } else if (what === "home" && other && HOME_RE.test(String(msg.home))) {
+      // On somebody else's island only while building there, and it does not grow.
+      const c = h.by.get(other.n);
+      if (!this.mayBuild(other, isle) || (c ? c !== client : other !== isle) || (other !== isle && msg.home[0] !== other.home[0])) return this.tellHood(client, other.n);
+      this.rebuilt(h, other, msg, client, isle.n);
+    }
+  }
+
+  mayBuild(isle, who) { return isle === who || isle.ties[who.n] === MAY_BUILD; }
+
+  // `client`, who is isle `by`, has changed this one; the rest get to see it.
+  rebuilt(h, isle, msg, client, by) {
+    isle.home = msg.home;
+    isle.notes = cleanNotes(msg.notes);
+    isle.rev += 1;
+    this.keepSoon(h);
+    const { n, rev, home, notes } = isle;
+    for (const c of h.live.values()) this.send(c, c === client ? { t: "hood_isle", n, rev } : { t: "hood_isle", n, rev, home, notes, by });
+  }
+
   handle(client, msg) {
     const t = msg.t;
     const room = client.room;
@@ -348,6 +582,10 @@ export class LobbyDO {
       if (PID_RE.test(String(msg.pid || ""))) client.pid = msg.pid;
       this.send(client, { t: "welcome", id: client.id, name: client.name });
       if (room) this.roomChanged(room);
+      if (client.hood) this.renamed(client);
+    } else if (t === "hood") {
+      // One after another: they wait for the storage.
+      client.line = (client.line || Promise.resolve()).then(() => this.hoodSays(client, msg)).catch((e) => console.log("bad hood message", client.id, msg.do, String(e)));
     } else if (t === "list") {
       this.send(client, { t: "rooms", rooms: this.openRooms().slice(0, 30).map((r) => this.info(r)) });
     } else if (t === "create" && msg.home !== undefined) {
@@ -379,6 +617,9 @@ export class LobbyDO {
     } else if (t === "leave") {
       this.leave(client);
       this.send(client, { t: "room", room: null });
+    } else if (!room && client.hood && t === "state") {
+      const out = this.stateOf(client, msg);
+      if (out) for (const c of client.hood.h.live.values()) if (c !== client && !c.room) this.send(c, out);
     } else if (!room) {
       this.send(client, { t: "error", msg: "No estás en ninguna sala" });
     } else if (t === "home") {
@@ -427,16 +668,8 @@ export class LobbyDO {
       }
     } else if (t === "state") {
       if (room.state !== "race" && !room.home) return;
-      // Token bucket: STATE_RATE per second on average, but a burst of
-      // updates that waited in a phone's network queue is not dropped.
-      const now = Date.now();
-      client.tokens = Math.min(STATE_BURST, (client.tokens ?? STATE_BURST) + (now - (client.lastState || now)) * STATE_RATE / 1000);
-      client.lastState = now;
-      if (client.tokens < 1) return;
-      client.tokens -= 1;
-      const out = { t: "state", id: client.id };
-      for (const k of ["p", "y", "h", "v", "f", "s", "d", "c", "b"]) if (k in msg) out[k] = msg[k];
-      this.broadcast(room, out, client);
+      const out = this.stateOf(client, msg);
+      if (out) this.broadcast(room, out, client);
     } else if (t === "finish") {
       if (room.state === "race" && !room.finished.has(client.id)) {
         let tm = parseFloat(msg.time);
