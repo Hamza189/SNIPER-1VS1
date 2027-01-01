@@ -556,6 +556,7 @@ const GIFTS = [
   { to: "d27eddb33ee523142054b75c65c51c6e1c05dba5101c90f2498744d686207f8c", id: "pruebas-1", coins: 50000 },
   { to: "3fc3200e127150307d8511b48114f8b64c1c8c121443ff66d769e3b4adb6d49a", id: "regalo-2-monedas", coins: 100000 },
   { to: "3fc3200e127150307d8511b48114f8b64c1c8c121443ff66d769e3b4adb6d49a", id: "regalo-2-diamantes", gems: 5000 },
+  { to: "d27eddb33ee523142054b75c65c51c6e1c05dba5101c90f2498744d686207f8c", id: "regalo-3-diamantes", gems: 5000 },
 ];
 
 export class SavesDO {
