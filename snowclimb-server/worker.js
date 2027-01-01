@@ -22,7 +22,7 @@
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
-const WORLDS = 16;
+const WORLDS = 18;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
 // Plan of a house (scripts/home/home_layout.gd): level, ground and 4 characters per piece.
@@ -36,6 +36,14 @@ const MAX_ISLES = 10;
 const TIES = ["vecino", "amistad", "mejor", "familia", "pareja"];
 const MAY_BUILD = "pareja"; // one at most for each island
 const KEY_RE = /^[0-9a-f]{32}$/;
+// Friends: who is who by `f`, a random number of the account. A name belongs to
+// one player only, and friends are asked for by it (docs/amigos.md).
+const MAX_PALS = 50;
+const MAX_ASKS = 30;
+const NAME_LIFE = 180; // days without playing until somebody else may take the name
+const NO_NAME = /^gatito ?\d{0,4}$/; // the ones that the game makes up
+const MAX_CHAT = 120;
+const MAX_VOICE = 1500; // bytes in one piece of voice
 const HOOD_RE = /^[0-9a-f]{20}$/;
 const MAX_MSG = 4096;
 const STATE_RATE = 30;
@@ -129,6 +137,15 @@ export default {
 
 // ---------------------------------------------------------------- rooms
 
+const clean = (s, most) => typeof s === "string" ? [...s.replace(/[\u0000-\u001f\u007f]/g, "").trim()].slice(0, most).join("").trim() : "";
+/** Names that look the same are the same: no accents, no capitals. */
+const fold = (n) => n.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/\s+/g, " ").trim();
+const today = () => Math.floor(Date.now() / 86400000);
+/** Only one partner at most. */
+function tieTo(ties, who, tie) {
+  if (tie === MAY_BUILD) for (const k of Object.keys(ties)) if (ties[k] === MAY_BUILD) ties[k] = "amistad";
+  ties[who] = tie;
+}
 const clampWorld = (w) => { const n = parseInt(w, 10); return Number.isFinite(n) ? Math.max(1, Math.min(WORLDS, n)) : 1; };
 const cleanName = (n) => typeof n === "string" ? n.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 24) : "";
 function cleanNotes(o) {
@@ -153,6 +170,10 @@ function cleanOutfit(o) {
 export class LobbyDO {
   constructor(state, env) {
     this.store = state.storage;
+    this.env = env || {};
+    this.pals = new Map();   // f -> what we keep of somebody (or a Promise of it)
+    this.online = new Map(); // f -> client
+    this.line = Promise.resolve(); // friends: one thing after another
     this.hoods = new Map(); // the ones with somebody in them: id -> Promise of the hood
     this.clients = new Set();
     this.rooms = new Map();
@@ -166,13 +187,15 @@ export class LobbyDO {
     }
     const pair = new WebSocketPair();
     const [cli, srv] = Object.values(pair);
+    srv.binaryType = "arraybuffer";
     srv.accept();
-    const client = { ws: srv, id: this.nextId++, name: "", room: null, color: COLORS[0], outfit: {}, ready: false, pid: "", lastState: 0 };
+    const client = { ws: srv, id: this.nextId++, name: "", room: null, color: COLORS[0], outfit: {}, ready: false, pid: "", lastState: 0, f: "", ears: false };
     client.name = "Gatito" + client.id;
     this.clients.add(client);
     if (!this.timer) this.timer = setInterval(() => this.raceTimeout(), 10000);
     srv.addEventListener("message", (ev) => {
-      if (typeof ev.data !== "string" || ev.data.length > MAX_MSG) return;
+      if (typeof ev.data !== "string") return this.voice(client, ev.data);
+      if (ev.data.length > MAX_MSG) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg && typeof msg === "object" && !Array.isArray(msg)) {
@@ -183,6 +206,7 @@ export class LobbyDO {
       if (!this.clients.has(client)) return;
       this.leave(client);
       this.leaveHood(client);
+      this.signOut(client);
       this.clients.delete(client);
       if (this.clients.size === 0 && this.timer) { clearInterval(this.timer); this.timer = null; }
     };
@@ -205,12 +229,24 @@ export class LobbyDO {
   info(room) {
     return {
       code: room.code, name: room.name, public: room.public, world: room.world, host: room.host.id,
-      state: room.state, max: room.max, home: !!room.home,
-      players: room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, outfit: p.outfit, ready: p.ready })),
+      state: room.state, max: room.max, home: !!room.home, by: room.by ? room.by.id : 0,
+      players: room.players.map((p) => ({ id: p.id, name: p.name, color: p.color, outfit: p.outfit, ready: p.ready, f: p.f, may: this.mayHere(p, room) })),
     };
   }
 
-  roomChanged(room) { this.broadcast(room, { t: "room", room: this.info(room) }); }
+  /** In a house: its owner, and whoever the owner calls their partner. */
+  mayHere(client, room) {
+    if (!room.home) return false;
+    if (room.host === client) return true;
+    const p = this.known(room.host.f);
+    return !!(p && client.f && p.ties[client.f] === MAY_BUILD);
+  }
+
+  roomChanged(room) {
+    if (room.by && (room.by.room !== room || !this.mayHere(room.by, room))) room.by = null;
+    this.broadcast(room, { t: "room", room: this.info(room) });
+    for (const p of room.players) this.moved(p);
+  }
 
   // A house: the plan is a short text that only the owner changes. Its code is
   // always the same one, so that friends can keep it.
@@ -302,6 +338,7 @@ export class LobbyDO {
     client.room = null;
     room.players = room.players.filter((p) => p !== client);
     if (client.hood) this.hoodWho(client.hood.h);
+    this.moved(client);
     if (room.home && room.host === client) {
       // Nobody stays in a house without its owner.
       this.rooms.delete(room.code);
@@ -314,6 +351,7 @@ export class LobbyDO {
         p.room = null;
         this.send(p, { t: "error", msg: client.name + " ha cerrado su casa" });
         this.send(p, { t: "room", room: null });
+        this.moved(p);
       }
       return;
     }
@@ -337,6 +375,7 @@ export class LobbyDO {
 
   raceTimeout() {
     const now = Date.now();
+    if (this.pals.size > 2000) this.inLine(() => { for (const f of [...this.pals.keys()]) if (!this.online.has(f)) this.pals.delete(f); });
     for (const room of this.rooms.values()) {
       if (room.state === "race" && now - room.raceStarted > 15 * 60 * 1000) {
         room.state = "lobby";
@@ -410,7 +449,7 @@ export class LobbyDO {
     return h.isles.map((s) => {
       const c = h.live.get(s.n);
       const there = c && !c.room;
-      return { n: s.n, name: s.name, on: !!c, id: there ? c.id : 0, color: COLORS[(s.n - 1) % COLORS.length], outfit: there ? c.outfit : {},
+      return { n: s.n, f: s.f || "", name: s.name, on: !!c, id: there ? c.id : 0, color: COLORS[(s.n - 1) % COLORS.length], outfit: there ? c.outfit : {},
         tie: me.ties[s.n] || TIES[0], may: s.ties[me.n] === MAY_BUILD, by: h.by.has(s.n) ? h.by.get(s.n).hood.isle.n : 0 };
     });
   }
@@ -446,8 +485,33 @@ export class LobbyDO {
       this.hoodNo(before, "Has entrado en el barrio desde otro aparato");
     }
     if (client.name) isle.name = client.name;
+    if (client.f) isle.f = client.f;
+    for (const c of h.live.values()) this.sameTies(c);
     this.tellHood(client);
     this.hoodWho(h);
+    this.moved(client);
+  }
+
+  /** What I call somebody is the same here and among my friends. */
+  sameTies(client) {
+    const p = this.known(client.f);
+    if (!p || !client.hood) return;
+    const { h, isle } = client.hood;
+    let learnt = false;
+    for (const s of h.isles) {
+      if (s === isle || !s.f) continue;
+      const here = isle.ties[s.n] || TIES[0];
+      if (p.ties[s.f]) { if (p.ties[s.f] !== here) this.tieIsle(h, isle, s.n, p.ties[s.f]); }
+      else if (here !== TIES[0]) { tieTo(p.ties, s.f, here); learnt = true; }
+    }
+    if (learnt) this.keepPal(client.f, p);
+  }
+
+  tieIsle(h, isle, n, tie) {
+    tieTo(isle.ties, n, tie);
+    const c = h.by.get(isle.n);
+    if (c && c.hood && c.hood.isle !== isle && isle.ties[c.hood.isle.n] !== MAY_BUILD) h.by.delete(isle.n);
+    this.keepSoon(h);
   }
 
   leaveHood(client) {
@@ -456,6 +520,7 @@ export class LobbyDO {
     for (const [n, c] of [...h.by]) if (c === client) h.by.delete(n);
     client.hood = null;
     if (h.live.get(isle.n) === client) h.live.delete(isle.n);
+    this.moved(client);
     if (h.live.size) return this.hoodWho(h);
     this.hoods.delete(h.id);
     if (h.timer) this.keepHood(h);
@@ -536,12 +601,10 @@ export class LobbyDO {
       await this.keepHood(h);
       this.hoodWho(h);
     } else if (what === "tie" && other && other !== isle && TIES.includes(msg.tie)) {
-      if (msg.tie === MAY_BUILD) for (const k of Object.keys(isle.ties)) if (isle.ties[k] === MAY_BUILD) isle.ties[k] = "amistad";
-      isle.ties[other.n] = msg.tie;
-      const c = h.by.get(isle.n);
-      if (c && c !== client && isle.ties[c.hood.isle.n] !== MAY_BUILD) h.by.delete(isle.n);
-      this.keepSoon(h);
+      this.tieIsle(h, isle, other.n, msg.tie);
       this.hoodWho(h);
+      if (client.f && other.f) await this.inLine(() => this.setTie(client, other.f, msg.tie));
+      else if (msg.tie === MAY_BUILD && h.live.has(other.n)) this.send(h.live.get(other.n), { t: "partner", f: "", n: isle.n, name: client.name });
     } else if (what === "build" && other) {
       const c = h.by.get(other.n);
       if (!msg.on) { if (c === client) { h.by.delete(other.n); this.hoodWho(h); } return; }
@@ -553,9 +616,9 @@ export class LobbyDO {
       h.by.set(other.n, client);
       this.hoodWho(h);
     } else if (what === "home" && other && HOME_RE.test(String(msg.home))) {
-      // On somebody else's island only while building there, and it does not grow.
+      // On somebody else's island only while building there, and it does not shrink.
       const c = h.by.get(other.n);
-      if (!this.mayBuild(other, isle) || (c ? c !== client : other !== isle) || (other !== isle && msg.home[0] !== other.home[0])) return this.tellHood(client, other.n);
+      if (!this.mayBuild(other, isle) || (c ? c !== client : other !== isle) || (other !== isle && msg.home[0] < other.home[0])) return this.tellHood(client, other.n);
       this.rebuilt(h, other, msg, client, isle.n);
     }
   }
@@ -572,17 +635,298 @@ export class LobbyDO {
     for (const c of h.live.values()) this.send(c, c === client ? { t: "hood_isle", n, rev } : { t: "hood_isle", n, rev, home, notes, by });
   }
 
+  // -------------------------------------------------------------- friends
+  //
+  // Of each player, under "pal:" + f: {name, seen, pals: [f], ties: {f: what I
+  // call them}, asks: [who asks me], sent: [whom I have asked], no: [whom I have
+  // turned down]}. "name:" + folded name -> f.
+
+  inLine(job) { return (this.line = this.line.then(job).catch((e) => console.log("friends", String(e)))); }
+
+  /** What we have at hand of somebody: always there for whoever is connected. */
+  known(f) { return (f && this.pals.get(f)) || null; }
+
+  async palsOf(all) {
+    const missing = [...new Set(all)].filter((f) => !this.pals.has(f));
+    for (let i = 0; i < missing.length; i += 100) {
+      const got = await this.store.get(missing.slice(i, i + 100).map((f) => "pal:" + f));
+      for (const [k, p] of got) this.pals.set(k.slice(4), p);
+    }
+    return all.map((f) => this.known(f));
+  }
+
+  keepPal(f, p) { this.pals.set(f, p); return this.store.put("pal:" + f, p); }
+
+  /** The account tells who it is; anywhere but on our own server, a key does. */
+  async whoIs(msg) {
+    if (KEY_RE.test(String(msg.key || ""))) return (await sha256hex("key:" + msg.key)).slice(0, 32);
+    if (!this.env.SAVES || !PID_RE.test(String(msg.id || "")) || !SECRET_RE.test(String(msg.secret || ""))) return "";
+    const r = await this.env.SAVES.get(this.env.SAVES.idFromName("main")).fetch(new Request("https://saves/who", { method: "POST", body: JSON.stringify({ id: msg.id, secret: msg.secret }) }));
+    return r.ok ? (await r.json()).f || "" : "";
+  }
+
+  async signIn(client, msg) {
+    const f = await this.whoIs(msg);
+    if (!this.clients.has(client)) return;
+    if (!f) return this.send(client, { t: "me", f: "", name: "", taken: false });
+    if (client.f !== f) this.signOut(client);
+    const before = this.online.get(f);
+    if (before && before !== client) { this.signOut(before); this.send(before, { t: "me", f: "", name: "", taken: false, other: true }); }
+    let [p] = await this.palsOf([f]);
+    if (!p) this.pals.set(f, (p = { name: "", seen: 0, pals: [], ties: {}, asks: [], sent: [], no: [] }));
+    client.f = f;
+    this.online.set(f, client);
+    const want = clean(msg.name, 16);
+    const taken = !p.name && !!want && !NO_NAME.test(fold(want)) && !(await this.claim(f, p, want));
+    if (p.seen !== today()) { p.seen = today(); if (p.name || p.pals.length) await this.keepPal(f, p); }
+    if (p.name) client.name = p.name;
+    this.send(client, { t: "me", f, name: p.name, taken });
+    if (client.hood) { client.hood.isle.f = f; this.sameTies(client); this.renamed(client); }
+    if (client.room) this.roomChanged(client.room);
+    await this.tellPals(client);
+    this.moved(client, true);
+    if (!this.clients.has(client)) this.signOut(client); // gone meanwhile
+  }
+
+  signOut(client) {
+    const p = this.known(client.f);
+    if (p && this.online.get(client.f) === client) {
+      this.online.delete(client.f);
+      for (const o of p.pals) { const c = this.online.get(o); if (c) this.send(c, { t: "friend", f: client.f, name: p.name, on: false, at: {} }); }
+    }
+    client.f = "";
+    client.at = "";
+  }
+
+  /** The name is theirs from now on, unless somebody else has it. */
+  async claim(f, p, name) {
+    const k = fold(name);
+    const owner = await this.store.get("name:" + k);
+    if (owner && owner !== f) {
+      const [o] = await this.palsOf([owner]);
+      if (o && fold(o.name) === k) {
+        if (this.online.has(owner) || today() - o.seen < NAME_LIFE) return false;
+        o.name = "";
+        await this.keepPal(owner, o);
+      }
+    }
+    if (p.name && fold(p.name) !== k) await this.store.delete("name:" + fold(p.name));
+    p.name = name;
+    await this.store.put("name:" + k, f);
+    await this.keepPal(f, p);
+    return true;
+  }
+
+  async newName(client, msg) {
+    if (!client.f) await this.signIn(client, msg);
+    const p = this.known(client.f);
+    const name = clean(msg.name, 16);
+    client.named = (client.named || 0) + 1;
+    const no = (why) => this.send(client, { t: "name", ok: false, name, msg: why });
+    if (!p || client.named > 30) return no("Ahora no se puede cambiar. Prueba más tarde");
+    if (!fold(name) || NO_NAME.test(fold(name))) return no("Ese nombre no vale: elige otro");
+    if (!(await this.claim(client.f, p, name))) return no(`Ya hay alguien que se llama «${name}». Elige otro`);
+    client.name = name;
+    this.send(client, { t: "name", ok: true, name, msg: "" });
+    if (client.room) this.roomChanged(client.room);
+    if (client.hood) this.renamed(client);
+    this.moved(client, true);
+  }
+
+  /** Where somebody is, as far as their friends may know: never the code. */
+  whereIs(c) {
+    const r = c.room;
+    if (r && r.home) return { w: "casa", of: r.host === c ? "" : r.host.name, go: r.host === c && r.players.length < r.max };
+    if (r) return { w: r.state === "race" ? "carrera" : r.public ? "sala" : "privada", world: r.world, n: r.players.length, max: r.max, go: r.public && r.state === "lobby" && r.players.length < r.max };
+    return { w: c.hood ? "barrio" : "", go: false };
+  }
+
+  moved(client, anyway = false) {
+    const p = this.known(client.f);
+    if (!p || this.online.get(client.f) !== client) return;
+    const at = this.whereIs(client);
+    const text = JSON.stringify(at);
+    if (text === client.at && !anyway) return;
+    client.at = text;
+    for (const o of p.pals) { const c = this.online.get(o); if (c) this.send(c, { t: "friend", f: client.f, name: p.name, on: true, at }); }
+  }
+
+  async tellPals(client) {
+    const p = this.known(client.f);
+    if (!p) return;
+    await this.palsOf([...p.pals, ...p.asks, ...p.sent]);
+    const short = (f) => ({ f, name: (this.known(f) || {}).name || "Gatito" });
+    this.send(client, { t: "friends", asks: p.asks.map(short), sent: p.sent.map(short), list: p.pals.map((f) => {
+      const c = this.online.get(f);
+      return { ...short(f), tie: p.ties[f] || "amistad", may: ((this.known(f) || { ties: {} }).ties[client.f]) === MAY_BUILD, on: !!c, at: c ? this.whereIs(c) : {} };
+    }) });
+  }
+
+  async tellPal(f) { const c = this.online.get(f); if (c) await this.tellPals(c); }
+
+  async setTie(client, to, tie) {
+    const p = this.known(client.f);
+    if (!p) return;
+    const was = p.ties[to];
+    tieTo(p.ties, to, tie);
+    await this.keepPal(client.f, p);
+    if (client.hood) { this.sameTies(client); this.hoodWho(client.hood.h); }
+    if (client.room && client.room.home) this.roomChanged(client.room);
+    await this.tellPals(client);
+    await Promise.all(p.pals.map((f) => this.tellPal(f)));
+    const c = this.online.get(to);
+    const o = this.known(to);
+    if (c && tie === MAY_BUILD && was !== tie && !(o && o.ties[client.f] === MAY_BUILD)) this.send(c, { t: "partner", f: client.f, n: 0, name: client.name });
+  }
+
+  async palSays(client, msg) {
+    const f = client.f;
+    const p = this.known(f);
+    const say = (text, ok = false) => this.send(client, { t: "friend_say", msg: text, ok });
+    if (!p) return say("Ahora no hay conexión con tus amigos");
+    if (!p.name) return say("Antes ponte un nombre: es como te encuentran tus amigos");
+    const what = msg.do;
+    client.asked = (client.asked || 0) + 1;
+    if (client.asked > 400) return say("Demasiadas peticiones. Prueba más tarde");
+    let to = KEY_RE.test(String(msg.f || "")) ? msg.f : "";
+    if (what === "add" && !to) {
+      const name = clean(msg.name, 16);
+      to = (fold(name) && await this.store.get("name:" + fold(name))) || "";
+      const [o] = to ? await this.palsOf([to]) : [null];
+      if (!o || fold(o.name) !== fold(name)) return say(`No hay nadie que se llame «${name}»`);
+    }
+    const [o] = to ? await this.palsOf([to]) : [null];
+    if (!o) return;
+    if (to === f) return say("Ese eres tú");
+    const drop = (list, who) => { const i = list.indexOf(who); if (i >= 0) list.splice(i, 1); return i >= 0; };
+    const both = async () => { await this.keepPal(f, p); await this.keepPal(to, o); await this.tellPal(f); await this.tellPal(to); };
+    const there = this.online.get(to);
+    if (what === "add" || what === "yes") {
+      if (p.pals.includes(to)) return say(`${o.name} ya está entre tus amigos`, true);
+      if (what === "yes" && !p.asks.includes(to)) return;
+      if (p.pals.length >= MAX_PALS) return say(`Ya tienes ${MAX_PALS} amigos, el máximo`);
+      drop(p.no, to);
+      if (p.asks.includes(to) || o.sent.includes(f)) {
+        if (o.pals.length >= MAX_PALS) return say(`${o.name} ya no puede tener más amigos`);
+        for (const [a, b, who] of [[p.asks, p.sent, to], [o.asks, o.sent, f]]) { drop(a, who); drop(b, who); }
+        p.pals.push(to);
+        o.pals.push(f);
+        await both();
+        if (there) this.send(there, { t: "friend_say", msg: `${p.name} y tú ya sois amigos`, ok: true });
+        return say(`${o.name} y tú ya sois amigos`, true);
+      }
+      if (p.sent.includes(to)) return say(`Ya se lo has pedido a ${o.name}: falta que acepte`, true);
+      if (p.sent.length >= MAX_ASKS || o.asks.length >= MAX_ASKS) return say("Hay demasiadas peticiones sin contestar");
+      p.sent.push(to);
+      if (!o.no.includes(f)) { o.asks.push(f); if (there) this.send(there, { t: "friend_ask", f, name: p.name }); }
+      await both();
+      return say(`Petición enviada a ${o.name}`, true);
+    }
+    if (what === "no") { if (drop(p.asks, to)) { p.no.push(to); if (p.no.length > 100) p.no.shift(); await both(); } return; }
+    if (what === "cancel") { if (drop(p.sent, to)) { drop(o.asks, f); await both(); } return; }
+    if (!p.pals.includes(to)) return;
+    if (what === "drop") {
+      drop(p.pals, to);
+      drop(o.pals, f);
+      const mate = p.ties[to] === MAY_BUILD;
+      delete p.ties[to];
+      delete o.ties[f];
+      if (mate && client.hood) { const s = client.hood.h.isles.find((i) => i.f === to); if (s) { this.tieIsle(client.hood.h, client.hood.isle, s.n, TIES[0]); this.hoodWho(client.hood.h); } }
+      if (client.room && client.room.home) this.roomChanged(client.room);
+      await both();
+    } else if (what === "tie" && TIES.includes(msg.tie)) {
+      await this.setTie(client, to, msg.tie);
+    } else if (!there) {
+      say(`${o.name} no está conectado ahora`);
+    } else if (what === "go") {
+      const at = this.whereIs(there);
+      if (!at.go) return say(`Ahora no puedes entrar donde está ${o.name}`);
+      this.enter(client, there.room);
+    } else if (what === "invite") {
+      const last = (client.invited ||= new Map());
+      const which = to + (msg.to === "barrio" ? " b" : "");
+      if (Date.now() - (last.get(which) || 0) < 4000) return say(`${o.name} ya tiene tu invitación`, true);
+      last.set(which, Date.now());
+      const r = client.room;
+      const inv = { t: "invite", f, name: p.name };
+      if (msg.to === "barrio") {
+        if (!client.hood) return say("No estás en ningún barrio");
+        const { h } = client.hood;
+        if (h.isles.some((s) => s.f === to)) return say(`${o.name} ya está en tu barrio`);
+        if (h.isles.length >= MAX_ISLES) return say("El barrio está lleno");
+        Object.assign(inv, { what: "barrio", code: h.code });
+      } else {
+        if (!r || r.state !== "lobby" || (r.home && r.host !== client)) return say("Ahora no puedes invitar");
+        if (r.players.length >= r.max) return say(r.home ? "La casa está llena" : "La sala está llena");
+        if (r.home && there.pid) r.guests.add(there.pid);
+        Object.assign(inv, { what: r.home ? "casa" : "sala", code: r.code, world: r.world });
+      }
+      this.send(there, inv);
+      say(`Invitación enviada a ${o.name}`, true);
+    }
+  }
+
+  // -------------------------------------------------------------- talking
+  //
+  // Only on the islands, where nobody comes without the code of a friend.
+
+  /** Whoever is with this one on an island. */
+  company(client) {
+    if (client.room) return client.room.home ? client.room.players.filter((c) => c !== client) : [];
+    return client.hood ? [...client.hood.h.live.values()].filter((c) => c !== client && !c.room) : [];
+  }
+
+  chat(client, msg) {
+    const text = clean(msg.text, MAX_CHAT);
+    const now = Date.now();
+    client.words = Math.min(5, (client.words ?? 5) + (now - (client.spoke || now)) / 1500);
+    client.spoke = now;
+    if (!text || client.words < 1) return;
+    client.words -= 1;
+    for (const c of this.company(client)) this.send(c, { t: "chat", id: client.id, name: client.name, text });
+  }
+
+  /** A piece of voice goes on as it came, after the number of who speaks. */
+  voice(client, data) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength < 8 || data.byteLength > MAX_VOICE) return;
+    const now = Date.now();
+    client.breath = Math.min(30, (client.breath ?? 30) + (now - (client.heard || now)) * 0.025);
+    client.heard = now;
+    if (client.breath < 1) return;
+    client.breath -= 1;
+    const out = new Uint8Array(data.byteLength + 4);
+    new DataView(out.buffer).setUint32(0, client.id, true);
+    out.set(new Uint8Array(data), 4);
+    for (const c of this.company(client)) if (c.ears) { try { c.ws.send(out.buffer); } catch (e) { /* closed */ } }
+  }
+
+  enter(client, r) {
+    if (r.state !== "lobby") this.send(client, { t: "error", msg: "Esa sala ya está en carrera, espera a que termine" });
+    else if (r.players.length >= r.max && !r.players.includes(client)) this.send(client, { t: "error", msg: "La sala está llena" });
+    else if (r.home && r.ask && !r.players.includes(client) && !(client.pid && r.guests.has(client.pid)) && !this.mayHere(client, r)) this.knock(client, r);
+    else this.join(client, r);
+  }
+
   handle(client, msg) {
     const t = msg.t;
     const room = client.room;
     if (t === "hello") {
       const name = String(msg.name || "").trim().slice(0, 16);
-      if (name) client.name = name;
+      const p = this.known(client.f);
+      if (name && !(p && p.name)) client.name = name;
       client.outfit = cleanOutfit(msg.outfit);
       if (PID_RE.test(String(msg.pid || ""))) client.pid = msg.pid;
       this.send(client, { t: "welcome", id: client.id, name: client.name });
       if (room) this.roomChanged(room);
       if (client.hood) this.renamed(client);
+    } else if (t === "me" || t === "name" || t === "friend") {
+      const job = t === "me" ? "signIn" : t === "name" ? "newName" : "palSays";
+      // What comes after it has to find it done.
+      client.line = Promise.all([client.line, this.inLine(() => this[job](client, msg))]);
+    } else if (t === "chat") {
+      this.chat(client, msg);
+    } else if (t === "ears") {
+      client.ears = !!msg.on;
     } else if (t === "hood") {
       // One after another: they wait for the storage.
       client.line = (client.line || Promise.resolve()).then(() => this.hoodSays(client, msg)).catch((e) => console.log("bad hood message", client.id, msg.do, String(e)));
@@ -600,10 +944,7 @@ export class LobbyDO {
       const code = String(msg.code || "").trim().toUpperCase();
       const r = this.rooms.get(code);
       if (!r) this.send(client, { t: "error", msg: "No existe ninguna sala con el código " + code });
-      else if (r.state !== "lobby") this.send(client, { t: "error", msg: "Esa sala ya está en carrera, espera a que termine" });
-      else if (r.players.length >= r.max && !r.players.includes(client)) this.send(client, { t: "error", msg: "La sala está llena" });
-      else if (r.home && r.ask && !r.players.includes(client) && !(client.pid && r.guests.has(client.pid))) this.knock(client, r);
-      else this.join(client, r);
+      else this.enter(client, r);
     } else if (t === "quick") {
       const world = msg.world;
       const open = this.openRooms().filter((r) => world == null || r.world === clampWorld(world));
@@ -623,11 +964,20 @@ export class LobbyDO {
     } else if (!room) {
       this.send(client, { t: "error", msg: "No estás en ninguna sala" });
     } else if (t === "home") {
-      if (room.home && room.host === client && HOME_RE.test(String(msg.home))) {
-        room.home = msg.home;
-        room.notes = cleanNotes(msg.notes);
-        this.broadcast(room, { t: "home", home: room.home, notes: room.notes }, client);
-      }
+      if (!room.home || !HOME_RE.test(String(msg.home))) return;
+      // A partner only while building, and the island does not shrink.
+      if (room.host !== client && (room.by !== client || !this.mayHere(client, room) || msg.home[0] < room.home[0]))
+        return this.send(client, { t: "home", home: room.home, notes: room.notes, no: true });
+      room.home = msg.home;
+      room.notes = cleanNotes(msg.notes);
+      this.broadcast(room, { t: "home", home: room.home, notes: room.notes, by: client.id }, client);
+      if (room.host !== client) this.send(client, { t: "home_ok" });
+    } else if (room.home && t === "build") {
+      if (!msg.on) { if (room.by === client) { room.by = null; this.roomChanged(room); } return; }
+      if (!this.mayHere(client, room)) return this.roomChanged(room);
+      if (room.by && room.by !== client) { this.send(client, { t: "error", msg: room.by.name + " está construyendo ahora mismo" }); return this.roomChanged(room); }
+      room.by = client;
+      this.roomChanged(room);
     } else if (room.home && room.host === client && t === "let") {
       this.answer(room, parseInt(msg.id, 10), !!msg.ok);
     } else if (room.home && room.host === client && t === "home_ask") {
@@ -764,13 +1114,13 @@ if(${alone}&&(navigator.standalone||matchMedia("(display-mode: standalone),(disp
 
 /** What this server keeps. Update it whenever that changes. */
 const PRIVACY = `<div style="text-align:left"><p>Snow Climb es un juego. Se puede jugar sin cuenta y no lleva anuncios ni programas de seguimiento.</p>
-<p><strong>Qué guardamos.</strong> Tu número de jugador, tu código de recuperación cifrado y tu partida: nombre que elijas en el juego, monedas, récords, ropa y casa.</p>
+<p><strong>Qué guardamos.</strong> Tu número de jugador, tu código de recuperación cifrado y tu partida: nombre que elijas en el juego, monedas, récords, ropa, casa y lista de amigos.</p>
 <p><strong>Si entras con Google.</strong> Solo recibimos el número de tu cuenta, y lo guardamos cifrado para reconocerte en otro dispositivo. No pedimos ni recibimos tu nombre, tu correo, tu foto ni tu contraseña.</p>
 <p><strong>Si entras con correo.</strong> Usamos tu dirección para enviarte el código mediante Brevo. En nuestro servidor queda solo cifrada.</p>
-<p><strong>Al jugar online.</strong> Los demás jugadores ven tu nombre y tu gatito, y tu casa quien tenga tu código.</p>
+<p><strong>Al jugar online.</strong> Los demás jugadores ven tu nombre y tu gatito, y tu casa quien tenga tu código. Tus amigos ven además si estás conectado y dónde. Lo que escribes o dices en una isla llega solo a quien está en ella y <strong>no se guarda ni se graba</strong>; el micrófono está apagado hasta que lo enciendes.</p>
 <p><strong>Con quién se comparte.</strong> No vendemos ni cedemos datos. El servidor está en Cloudflare, que recibe tu dirección IP como cualquier web.</p>
 <p><strong>Borrar tus datos.</strong> Escribe al correo de contacto que sale en la pantalla de Google al entrar, con tu número de jugador. También puedes quitar el acceso desde tu cuenta de Google.</p>
-<p>Actualizado el 29 de diciembre de 2026.</p></div><p><a href="/">Jugar</a></p>`;
+<p>Actualizado el 1 de enero de 2027.</p></div><p><a href="/">Jugar</a></p>`;
 
 const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
 
@@ -833,6 +1183,11 @@ export class SavesDO {
     const acc = await this.storage.get(key);
     // `alt`: devices that entered with the account's e-mail.
     if (acc && acc.h !== hash && !(acc.alt || []).includes(hash)) return json({ error: "wrong_code" }, 403);
+    if (path === "/who") { // asked by the room server: not reachable from outside
+      const me = acc || { h: hash, data: "", t: Date.now(), created: Date.now() };
+      if (!me.f) { me.f = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join(""); await this.storage.put(key, me); }
+      return json({ f: me.f });
+    }
     if (path === "/api/save") {
       const data = typeof body.data === "string" ? body.data : JSON.stringify(body.data ?? null);
       if (data.length > MAX_SAVE) return json({ error: "too_big" }, 413);
