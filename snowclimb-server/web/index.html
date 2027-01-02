@@ -243,11 +243,11 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 		<script>
 (function () {
 	// What to download: tools/web_packs.mjs writes it here. null: one index.pck with everything.
-	const PACKS = {"pc":[{"file":"index.pck?v=47f5a116","size":20210672},{"file":"later.pck?v=1e368fd6","size":25911392}],"phone":[{"file":"phone.pck?v=3da87ab8","size":20210672},{"file":"later.pck?v=1e368fd6","size":25911392}]};
+	const PACKS = {"pc":[{"file":"index.pck?v=7e8ee9f0","size":20215536},{"file":"later.pck?v=1e368fd6","size":25911392}],"phone":[{"file":"phone.pck?v=5630dd9b","size":20215536},{"file":"later.pck?v=1e368fd6","size":25911392}]};
 	// Something of the page itself did not come. Without programs.js a phone would take the computer's pack.
 	if (!window.Engine || PACKS && !window.scPrograms) return window.scAgain(window.Engine ? 'programs.js' : 'index.js');
 	const again = window.scAgain, fail = window.scFail;
-	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":60966768,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":60971616,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 	let rest = null;
 	if (PACKS) {
 		// The kind of textures this graphics card reads (window.scGl: programs.js).

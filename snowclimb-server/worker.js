@@ -63,6 +63,7 @@ const PID_RE = /^GATO-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const SECRET_RE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const MAX_SAVE = 160 * 1024;
 const DEV_RE = /^[0-9a-f]{16}$/;
+const GIST_RE = /^[0-9a-f]{64}$/;
 const DAY = 24 * 3600 * 1000;
 const KEPT_DAYS = 7; // a copy of every account for each day of the week
 
@@ -1372,8 +1373,14 @@ export class SavesDO {
       // stays and, if it is this one, comes back with `force`.
       const dev = DEV_RE.test(body.dev) ? body.dev : "";
       const newer = acc && acc.data && acc.data !== data && acc.by !== dev && (Number(body.base) || 0) < acc.t;
-      if (dev && newer && body.force !== true) return json({ error: "newer", data: acc.data, t: acc.t }, 409);
-      const writes = { [key]: { ...(acc || { h: hash, created: t }), data, t, by: dev } };
+      // `gist` sums up what matters of it, and the last one of each device is kept: if it
+      // comes again, nothing has been done there since (`same`). A page that was closed
+      // while saving never heard that its save had arrived.
+      const gist = GIST_RE.test(body.gist) ? body.gist : "";
+      const { [dev]: last, ...others } = (acc && acc.seen) || {};
+      if (dev && newer && body.force !== true) return json({ error: "newer", data: acc.data, t: acc.t, same: !!gist && last === gist, old: !acc.by }, 409);
+      const seen = Object.fromEntries([...Object.entries(others), ...(dev && gist ? [[dev, gist]] : [])].slice(-MAX_DEVICES));
+      const writes = { [key]: { ...(acc || { h: hash, created: t }), data, t, by: dev, seen } };
       // Whatever happens to it later, what there was at the end of each day is kept a week.
       if (acc && acc.data && (Math.floor(acc.t / DAY) !== Math.floor(t / DAY) || newer)) {
         writes[`old:${id}:${newer ? "x" : Math.floor(acc.t / DAY) % KEPT_DAYS}`] = { data: acc.data, t: acc.t };
