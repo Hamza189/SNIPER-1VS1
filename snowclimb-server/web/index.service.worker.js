@@ -4,7 +4,7 @@
 // Incrementing CACHE_VERSION will kick off the install event and force
 // previously cached resources to be updated from the network.
 /** @type {string} */
-const CACHE_VERSION = '1798859830|24171784';
+const CACHE_VERSION = '1798904680|77277606';
 /** @type {string} */
 const CACHE_PREFIX = 'Snow Climb-sw-cache-';
 const CACHE_NAME = CACHE_PREFIX + CACHE_VERSION;
@@ -17,7 +17,7 @@ const ENSURE_CROSSORIGIN_ISOLATION_HEADERS = false;
 const CACHED_FILES = ["index.html","index.js","index.offline.html","index.icon.png","index.apple-touch-icon.png","index.audio.worklet.js","index.audio.position.worklet.js"];
 // Files that we might not want the user to preload, and will only be cached on first load.
 /** @type {string[]} */
-const CACHEABLE_FILES = ["index.wasm","index.programs.js","index.programs.json","index.pck?v=58ca27ce","phone.pck?v=f89b2c16","later.pck?v=0ca45e9e"];
+const CACHEABLE_FILES = ["index.wasm","index.programs.js","index.programs.json","index.pck?v=aab9468b","phone.pck?v=68f891e6","later.pck?v=e1f34afe"];
 const FULL_CACHE = CACHED_FILES.concat(CACHEABLE_FILES);
 
 self.addEventListener('install', (event) => {

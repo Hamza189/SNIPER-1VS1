@@ -9,8 +9,8 @@
 // The menu uses less than a third of them, and making them all kept it waiting
 // for 20 s. First go those of the menu (m), as fast as they can. Once it moves it
 // asks for the rest (scMore), a few at a time so that it does not stutter. A
-// loading screen asks for the ones it needs (scNeed: w worlds, k what other
-// worlds may have, h island, i endless run), as fast as they can; while
+// loading screen asks for the ones it needs (scNeed: A, B, C… worlds 1,
+// 2, 3…, h island, i endless run), as fast as they can; while
 // somebody plays, none is made.
 (function () {
 	'use strict';
