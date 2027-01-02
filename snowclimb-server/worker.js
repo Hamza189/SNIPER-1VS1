@@ -22,7 +22,7 @@
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
-const WORLDS = 18;
+const WORLDS = 20;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
 // Plan of a house (scripts/home/home_layout.gd): level, ground and 4 characters per piece.
