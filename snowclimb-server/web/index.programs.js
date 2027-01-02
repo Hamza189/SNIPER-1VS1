@@ -88,7 +88,8 @@
 		gl[k] = function (p, a, b, c) { return f.call(gl, p && p.scReal || p, a, b, c); };
 	});
 
-	fetch('index.programs.json').then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+	function ask() { return fetch('index.programs.json').then(function (r) { return r.ok ? r.json() : null; }); }
+	ask().catch(ask).then(function (d) {
 		if (!d) return end();
 		var texts = d.texts.map(function (runs, n) {
 			var t = [];
@@ -116,7 +117,10 @@
 			return list.concat(going).filter(function (w) { return wanted(w) && waiting.get(w.k) === w; }).length;
 		};
 		window.scMore = function () { if (!more) { more = true; hurry = 'm'; } };
-		(function step() {
+		// Whatever goes wrong here, the game makes its own shaders: it must not wait for these.
+		function step() { try { work(); } catch (e) { console.warn('shaders', e); end(); } }
+		step();
+		function work() {
 			if (gl.isContextLost()) return end();
 			going = going.filter(function (w) {
 				if (waiting.get(w.k) === w && !real.getProgramParameter(w.prog, par.COMPLETION_STATUS_KHR)) return true;
@@ -131,6 +135,6 @@
 				going.push(w);
 			}
 			if (going.length || list.length) setTimeout(step, going.length > 2 ? 6 : 30); else end();
-		})();
+		}
 	}).catch(end);
 })();

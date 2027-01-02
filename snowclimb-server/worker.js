@@ -7,6 +7,10 @@
 //  - POST /api/save {id, secret, data} and POST /api/load {id, secret} →
 //    SavesDO "main". An account is the player id (GATO-XXXX-XXXX) plus a
 //    secret recovery code made on the device; only its SHA-256 is stored.
+//    With {dev, base} (the device and the save it goes on from) nobody writes
+//    over what another device has saved since: 409 {error: "newer", data, t},
+//    unless {force: true}. One copy a day is kept for a week, and the one that
+//    was there before a forced one: POST /api/old {id, secret} → {copies}.
 //  - POST /api/mail/start {id, secret, email} sends a 6-digit code to that
 //    address and POST /api/mail/verify {id, secret, email, code} ties it to
 //    the account, or gives this device the account the address already has.
@@ -22,14 +26,14 @@
 //  - GET / → "Snow Climb server OK" (health check).
 
 const MAX_PLAYERS = 4;
-const WORLDS = 22;
+const WORLDS = 23;
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const CODE_RE = /^[A-HJ-NP-Z2-9]{5}$/;
 // Plan of a house (scripts/home/home_layout.gd): level, ground and 4 characters per piece.
 const HOME_RE = /^[1-8][0-4]([A-Za-z0-9_-]{4}){0,360}$/;
-// Messages on its giant hearts: "heart x z turn" -> text (HomeWorld.names()).
-const NOTE_RE = /^heart -?\d{1,2} -?\d{1,2} [0-3]( \d{1,2})?( b)?$/; // b = on its back
-const MAX_NOTES = 16;
+// Messages on its giant hearts and names of its kittens: "heart x z turn" -> text (HomeWorld.names()).
+const NOTE_RE = /^(?:heart|cat_[a-z]{1,16}) -?\d{1,2} -?\d{1,2} [0-3]( \d{1,2})?( b)?$/; // b = on its back
+const MAX_NOTES = 24;
 // Neighbourhoods: islands of friends round ours, kept here even with nobody
 // connected. What I call a neighbour says what they may do on my island.
 const MAX_ISLES = 10;
@@ -45,14 +49,22 @@ const NO_NAME = /^gatito ?\d{0,4}$/; // the ones that the game makes up
 const MAX_CHAT = 120;
 const MAX_VOICE = 1500; // bytes in one piece of voice
 const HOOD_RE = /^[0-9a-f]{20}$/;
+// The private key of a neighbourhood: whoever is new needs it besides the code.
+const PASS_WORDS = ["MIAU", "NUBE", "LUNA", "COPO", "LANA", "PATITA", "NIEVE", "OVILLO", "BIGOTE", "SARDINA"];
+const MAX_PASS = 12;
+const newPass = () => { const r = crypto.getRandomValues(new Uint32Array(2)); return PASS_WORDS[r[0] % PASS_WORDS.length] + (1000 + r[1] % 9000); };
 const MAX_MSG = 4096;
 const STATE_RATE = 30;
+const START_WAIT = 20000; // the countdown waits this long, at most, for the slowest to open the level
 const STATE_BURST = 8;
 const COLORS = ["#ff6b8b", "#5aa0ff", "#ffd23f", "#5ad17a", "#b07cff", "#ff9a3d", "#45d4d4", "#ff5ad1"];
 const OUTFIT_SLOTS = ["skin", "head", "face", "neck", "back"];
 const PID_RE = /^GATO-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 const SECRET_RE = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
-const MAX_SAVE = 64 * 1024;
+const MAX_SAVE = 160 * 1024;
+const DEV_RE = /^[0-9a-f]{16}$/;
+const DAY = 24 * 3600 * 1000;
+const KEPT_DAYS = 7; // a copy of every account for each day of the week
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -389,7 +401,16 @@ export class LobbyDO {
     }
     this.broadcast(room, { t: "left", id: client.id });
     this.checkRaceOver(room);
+    this.checkGo(room);
     this.roomChanged(room);
+  }
+
+  /** The countdown starts at once for everybody: when the level is open in every game that says so, or after START_WAIT. */
+  checkGo(room) {
+    if (room.state !== "race" || room.off || !room.here.size) return;
+    if (Date.now() - room.raceStarted < START_WAIT && room.players.some((p) => p.go && !room.here.has(p.id) && !room.finished.has(p.id))) return;
+    room.off = true;
+    this.broadcast(room, { t: "go" });
   }
 
   checkRaceOver(room) {
@@ -432,7 +453,9 @@ export class LobbyDO {
 
   // -------------------------------------------------------------- neighbourhoods
   //
-  // A hood: {id, code, boss, next, isles: [{n, hash, name, home, notes, rev, ties}]}
+  // A hood: {id, code, boss, next, isles: [{n, hash, name, home, notes, rev, ties}],
+  // pass: its private key ("" = none), asked: [f of whom the boss has invited, who
+  // need no key], out: [f of whom the boss has put out, who do not come back]}
   // and, while somebody is there, live: n -> client and by: n -> client building
   // on that island. A member is whoever has the key of an island; only its
   // SHA-256 is kept. `n` is how the neighbours know each other.
@@ -441,7 +464,7 @@ export class LobbyDO {
     if (!this.hoods.has(id)) {
       this.hoods.set(id, this.store.get("hood:" + id).then((h) => {
         if (!h) { this.hoods.delete(id); return null; }
-        return { ...h, live: new Map(), by: new Map() };
+        return { pass: "", asked: [], out: [], ...h, live: new Map(), by: new Map() };
       }));
     }
     return this.hoods.get(id);
@@ -450,8 +473,8 @@ export class LobbyDO {
   async keepHood(h) {
     clearTimeout(h.timer);
     h.timer = null;
-    const { id, code, boss, next, isles } = h;
-    if (isles.length) await this.store.put("hood:" + id, { id, code, boss, next, isles });
+    const { id, code, boss, next, isles, pass, asked, out } = h;
+    if (isles.length) await this.store.put("hood:" + id, { id, code, boss, next, isles, pass, asked, out });
     else await this.store.delete(["hood:" + id, "hoodcode:" + code]);
   }
 
@@ -505,7 +528,7 @@ export class LobbyDO {
     const guests = this.guestsOf(h).map((p) => this.whoIsHere(p.n, p.c));
     for (const [n, c] of h.live) {
       const me = h.isles.find((s) => s.n === n);
-      if (me) this.send(c, { t: "hood_who", code: h.code, boss: h.boss, isles: this.whoFor(h, me), guests });
+      if (me) this.send(c, { t: "hood_who", code: h.code, boss: h.boss, ...this.lockOf(h, n), isles: this.whoFor(h, me), guests });
       if (c.room && c.room !== told && onIsles(c)) this.broadcast(c.room, { t: "room", room: this.info(c.room) });
     }
   }
@@ -515,9 +538,12 @@ export class LobbyDO {
   tellHood(client, no = 0) {
     const { h, isle } = client.hood;
     const who = this.whoFor(h, isle);
-    this.send(client, { t: "hood", id: h.id, code: h.code, boss: h.boss, me: isle.n, no, guests: this.guestsOf(h).map((p) => this.whoIsHere(p.n, p.c)),
+    this.send(client, { t: "hood", id: h.id, code: h.code, boss: h.boss, ...this.lockOf(h, isle.n), me: isle.n, no, guests: this.guestsOf(h).map((p) => this.whoIsHere(p.n, p.c)),
       isles: h.isles.map((s, i) => ({ ...who[i], home: s.home, notes: s.notes, rev: s.rev })) });
   }
+
+  /** Everybody knows that there is a key; only the boss, which one. */
+  lockOf(h, n) { return { lock: !!h.pass, ...(h.boss === n ? { pass: h.pass } : {}) }; }
 
   // `gone`: that island is no longer there, so the game can forget it.
   hoodNo(client, why, gone = false) { this.send(client, { t: "hood_no", msg: why, gone }); }
@@ -606,7 +632,7 @@ export class LobbyDO {
         client.made = (client.made || 0) + 1;
         if (!HOME_RE.test(String(msg.home)) || client.made > 3) return this.hoodNo(client, "Ahora no se puede crear otro barrio. Prueba más tarde");
         const id = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => b.toString(16).padStart(2, "0")).join("");
-        const h = { id, code: "", boss: 1, next: 2, isles: [newIsle(1)], live: new Map(), by: new Map() };
+        const h = { id, code: "", boss: 1, next: 2, isles: [newIsle(1)], pass: msg.lock === true ? newPass() : "", asked: [], out: [], live: new Map(), by: new Map() };
         await this.newHoodCode(h);
         await this.keepHood(h);
         this.hoods.set(id, Promise.resolve(h));
@@ -622,7 +648,14 @@ export class LobbyDO {
         let isle = h.isles.find((s) => s.hash === hash);
         if (!isle) {
           if (!HOME_RE.test(String(msg.home))) return;
+          const asked = !!client.f && h.asked.includes(client.f);
+          if (client.f && h.out.includes(client.f)) return this.hoodNo(client, "No puedes volver a entrar en ese barrio si no te invita quien lo creó");
+          if (h.pass && !asked && fold(clean(msg.pass, MAX_PASS)) !== fold(h.pass)) {
+            client.tries = (client.tries || 0) + 1;
+            return this.send(client, { t: "hood_no", msg: msg.pass ? "Esa no es la clave del barrio" : "Ese barrio es privado: escribe también su clave", gone: false, lock: code });
+          }
           if (h.isles.length >= MAX_ISLES) return this.hoodNo(client, `Ese barrio está lleno: caben ${MAX_ISLES} islas`);
+          if (asked) h.asked = h.asked.filter((f) => f !== client.f);
           isle = newIsle(h.next++);
           h.isles.push(isle);
           await this.keepHood(h);
@@ -655,12 +688,20 @@ export class LobbyDO {
       const c = h.live.get(other.n);
       this.moveOut(h, other);
       await this.newHoodCode(h); // the old one would let them in again
+      if (h.pass) h.pass = newPass();
+      if (other.f) { h.out = [...h.out.filter((f) => f !== other.f), other.f].slice(-50); h.asked = h.asked.filter((f) => f !== other.f); }
       await this.keepHood(h);
+      const me = this.known(client.f); // nor do they build on my island any more when they visit me
+      if (me && me.ties[other.f] === MAY_BUILD) await this.inLine(() => this.setTie(client, other.f, "amistad"));
       if (c) { this.leaveHood(c); c.has = ""; this.hoodNo(c, client.name + " ha quitado tu isla del barrio", true); }
       for (const k of h.live.values()) this.tellHood(k);
       this.allMoved(h);
     } else if (what === "code" && h.boss === isle.n) {
       await this.newHoodCode(h);
+      await this.keepHood(h);
+      this.hoodWho(h);
+    } else if (what === "pass" && h.boss === isle.n) {
+      h.pass = clean(msg.pass, MAX_PASS);
       await this.keepHood(h);
       this.hoodWho(h);
     } else if (what === "tie" && other && other !== isle && TIES.includes(msg.tie)) {
@@ -929,6 +970,11 @@ export class LobbyDO {
         const { h } = client.hood;
         if (h.isles.some((s) => s.f === to)) return say(`${o.name} ya está en tu barrio`);
         if (h.isles.length >= MAX_ISLES) return say("El barrio está lleno");
+        if (h.boss === client.hood.isle.n) { // asked by the boss: no key, and whatever was before is forgotten
+          h.asked = [...h.asked.filter((x) => x !== to), to].slice(-50);
+          h.out = h.out.filter((x) => x !== to);
+          this.keepSoon(h);
+        }
         Object.assign(inv, { what: "barrio", code: h.code });
       } else if (over) {
         Object.assign(inv, { what: "barrio", code: client.hood.h.code, n: over });
@@ -950,7 +996,8 @@ export class LobbyDO {
       client.calls -= 1;
       last.set(to, { at: now, place, what: inv.what });
       this.send(there, inv);
-      say(`Invitación enviada a ${o.name}`, true);
+      const key = inv.what === "barrio" && !inv.n && client.hood.h.pass && client.hood.h.boss !== client.hood.isle.n;
+      say(`Invitación enviada a ${o.name}${key ? ". Le hará falta la clave: la tiene quien creó el barrio" : ""}`, true);
     }
   }
 
@@ -1017,6 +1064,7 @@ export class LobbyDO {
       if (name && !(p && p.name)) client.name = name;
       client.outfit = cleanOutfit(msg.outfit);
       if (PID_RE.test(String(msg.pid || ""))) client.pid = msg.pid;
+      client.go = !!msg.go; // its game waits for everybody's level to be open
       if (msg.hood !== undefined) client.has = String(msg.hood).slice(0, 40);
       this.send(client, { t: "welcome", id: client.id, name: client.name });
       if (room) this.roomChanged(room);
@@ -1129,9 +1177,17 @@ export class LobbyDO {
         room.finished = new Map();
         for (const p of room.players) p.ready = false;
         room.raceStarted = Date.now();
+        room.here = new Set();
+        room.off = false;
+        setTimeout(() => this.checkGo(room), START_WAIT + 50);
         this.roomChanged(room);
-        this.broadcast(room, { t: "start", world: room.world, countdown: 3 });
+        this.broadcast(room, { t: "start", world: room.world, countdown: 3, wait: true });
       }
+    } else if (t === "here") {
+      if (room.state !== "race") return;
+      if (room.off) return this.send(client, { t: "go" }); // the others are already on their way
+      room.here.add(client.id);
+      this.checkGo(room);
     } else if (t === "state") {
       if (room.state !== "race") return;
       const out = this.stateOf(client, msg);
@@ -1140,10 +1196,13 @@ export class LobbyDO {
       if (room.state === "race" && !room.finished.has(client.id)) {
         let tm = parseFloat(msg.time);
         if (!Number.isFinite(tm)) tm = 0;
+        // They all start at once, so the place is the order in which they get there. What the net takes must not leave the second with a better time.
+        if (tm >= 0) tm = Math.max(tm, ...room.finished.values());
         room.finished.set(client.id, tm);
         const place = tm >= 0 ? [...room.finished.values()].filter((v) => v >= 0).length : 0;
         this.broadcast(room, { t: "finish", id: client.id, name: client.name, time: tm, place });
         this.checkRaceOver(room);
+        this.checkGo(room);
         if (room.state === "lobby") this.roomChanged(room);
       }
     } else if (t === "ping") {
@@ -1308,7 +1367,18 @@ export class SavesDO {
       const data = typeof body.data === "string" ? body.data : JSON.stringify(body.data ?? null);
       if (data.length > MAX_SAVE) return json({ error: "too_big" }, 413);
       const t = Date.now();
-      await this.storage.put(key, { ...(acc || { h: hash, created: t }), data, t });
+      // `dev` is the device and `base` the save of the cloud it went on from. If another
+      // device has saved since then, nothing is overwritten: the game asks which one
+      // stays and, if it is this one, comes back with `force`.
+      const dev = DEV_RE.test(body.dev) ? body.dev : "";
+      const newer = acc && acc.data && acc.data !== data && acc.by !== dev && (Number(body.base) || 0) < acc.t;
+      if (dev && newer && body.force !== true) return json({ error: "newer", data: acc.data, t: acc.t }, 409);
+      const writes = { [key]: { ...(acc || { h: hash, created: t }), data, t, by: dev } };
+      // Whatever happens to it later, what there was at the end of each day is kept a week.
+      if (acc && acc.data && (Math.floor(acc.t / DAY) !== Math.floor(t / DAY) || newer)) {
+        writes[`old:${id}:${newer ? "x" : Math.floor(acc.t / DAY) % KEPT_DAYS}`] = { data: acc.data, t: acc.t };
+      }
+      await this.storage.put(writes);
       const to = await sha256hex(id);
       const gift = GIFTS.find((g) => g.to === to && !data.includes(g.id));
       return json({ ok: true, t, ...(gift ? { gift: { id: gift.id, coins: gift.coins || 0, gems: gift.gems || 0 } } : {}) });
@@ -1316,6 +1386,11 @@ export class SavesDO {
     if (path === "/api/load") {
       if (!acc || !acc.data) return json({ error: "not_found" }, 404);
       return json({ ok: true, data: acc.data, t: acc.t });
+    }
+    if (path === "/api/old") { // the copies of other days, newest first
+      if (!acc) return json({ error: "not_found" }, 404);
+      const all = [...(await this.storage.list({ prefix: `old:${id}:` })).values()].filter((c) => c.t < acc.t && Date.now() - c.t < 30 * DAY);
+      return json({ ok: true, copies: all.sort((a, b) => b.t - a.t) });
     }
     if (path === "/api/google/poll") {
       if (!this.env.GOOGLE_CLIENT_ID) return json({ error: "google_off" }, 503);

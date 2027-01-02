@@ -39,12 +39,16 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 #bar { width: min(62vw, 340px); height: 18px; padding: 4px; border-radius: 99px; background: rgba(6, 26, 74, .55); box-shadow: 0 2px 0 rgba(255, 255, 255, .22); }
 #fill { width: 0; min-width: 18px; height: 100%; border-radius: 99px; background: linear-gradient(#ffdc6b, #ffab1f); transition: width .25s; }
 #say { min-height: 1.4em; text-shadow: 0 2px 0 rgba(6, 26, 74, .5); }
-#status-notice { display: none; margin: 0 2rem; padding: 1rem 1.4rem; border-radius: 1rem; background: rgba(6, 26, 74, .8); line-height: 1.4; text-align: center; -webkit-user-select: text; user-select: text; }
+#status-notice button { margin-top: 1rem; padding: .7rem 1.4rem; border: 0; border-radius: 99px; background: linear-gradient(#ffdc6b, #ffab1f); color: #4a2b00; font: inherit; }
+#status-notice { display: none; white-space: pre-line; margin: 0 2rem; padding: 1rem 1.4rem; border-radius: 1rem; background: rgba(6, 26, 74, .8); line-height: 1.4; text-align: center; -webkit-user-select: text; user-select: text; }
 		</style>
 		<script>
 (function () {
 	'use strict';
-	// Real speed of the screen: the shortest steady gap between two pictures.
+	// Real speed of the screen: the usual gap between two pictures, without those
+	// that were lost. An average, because Safari rounds the times to 1 ms: a screen
+	// of 60 gives gaps of 16 and 17, and 1000 / 16 is 62.5 (the game then aimed at
+	// 63 pictures a second, never reached it and never gave the sharpness back).
 	var last = 0, gaps = [], best = 0, low = false;
 	if (navigator.getBattery) navigator.getBattery().then(function (b) {
 		function look() { low = !b.charging && b.level <= 0.21; }
@@ -58,10 +62,13 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 		if (d > 2 && d < 60) gaps.push(d);
 		if (gaps.length >= 60) {
 			gaps.sort(function (a, b) { return a - b; });
-			var hz = 1000 / gaps[15];
+			var sum = 0, n = 0;
+			for (var g = 5; g < 60; g++) if (gaps[g] <= gaps[15] * 1.3) { sum += gaps[g]; n++; }
+			var hz = 1000 * n / sum;
 			gaps = [];
 			var known = [30, 60, 72, 75, 90, 100, 120, 144, 165, 240];
-			for (var i = 0; i < known.length; i++) if (Math.abs(hz - known[i]) < known[i] * 0.04) hz = known[i];
+			var near = known.reduce(function (a, b) { return Math.abs(b - hz) < Math.abs(a - hz) ? b : a; });
+			if (Math.abs(hz - near) < near * 0.05) hz = near;
 			// A browser saving battery draws 30 pictures a second, whatever the
 			// game does: Chrome with little battery, Safari in Low Power Mode.
 			if (hz > best || (low && hz === 30)) { best = hz; window.scHz = Math.round(hz); }
@@ -117,6 +124,88 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	});
 	document.addEventListener('focusout', function () { setTimeout(function () { scrollTo(0, 0); }, 60); });
 
+	// A download that goes quiet without breaking off (a phone that changes from
+	// the wifi to its own network, a server that is being updated) left the bar
+	// there for ever: after 15 s without a byte it counts as broken, and whoever
+	// asked for it asks again. Counted in steps, so that a page that was asleep or
+	// busy does not take it for silence. A pack of another version than the one
+	// asked for is no good either.
+	var plain = window.fetch && window.fetch.bind(window), QUIET = 6, STEP = 2500;
+	if (plain && window.ReadableStream && window.AbortController) window.fetch = function (what, more) {
+		var url = String(what && what.url || what), stop = new AbortController(), quiet = 0, asked = true;
+		if (!/\.(wasm|pck|json)(\?|$)/.test(url)) return plain(what, more);
+		var watch = setInterval(function () { if (asked && ++quiet >= QUIET) { clearInterval(watch); stop.abort(); } }, STEP);
+		function over(e) { clearInterval(watch); throw e; }
+		return plain(what, Object.assign({}, more, { signal: stop.signal })).then(function (r) {
+			var tag = r.headers.get('ETag'), v = /[?&]v=(\w+)/.exec(url);
+			if (r.ok && tag && v && tag.indexOf(v[1]) < 0) { stop.abort(); over(new Error('another version')); }
+			if (!r.body) { clearInterval(watch); return r; }
+			var from = r.body.getReader();
+			asked = false;
+			return new Response(new ReadableStream({
+				pull: function (c) {
+					asked = true;
+					quiet = 0;
+					return from.read().then(function (d) {
+						asked = false;
+						if (!d.done) return c.enqueue(d.value);
+						clearInterval(watch);
+						c.close();
+					}, over);
+				},
+				cancel: function (why) { clearInterval(watch); return from.cancel(why); },
+			}), { status: r.status, statusText: r.statusText, headers: r.headers });
+		}, over);
+	};
+	// The engine's own file, which the page waits for, can go quiet too.
+	setTimeout(function () { if (!window.Engine && window.scAgain) window.scAgain('index.js'); }, 30000);
+
+	// What the page has to remember when it loads itself again. Not in
+	// sessionStorage: with the cookies switched off, only asking for it is an error.
+	window.scKeep = function (k, v) {
+		var all = Object.assign({}, history.state);
+		if (v !== undefined) { all[k] = v; history.replaceState(all, ''); }
+		return all[k] || 0;
+	};
+	function soon(p, ms) { return Promise.race([p, new Promise(function (r) { setTimeout(r, ms); })]).catch(function () {}); }
+	function show(id, on) { var e = document.getElementById(id); if (e) e.style.display = on ? 'block' : 'none'; return e; }
+
+	// The game cannot go on. Kept among the apps of a phone there is nothing to load the page again with: hence the button.
+	window.scFail = function (why) {
+		console.error(why);
+		show('bar'); show('say');
+		var e = show('status-notice', true), b = document.createElement('button');
+		if (!e) return;
+		e.textContent = why;
+		b.textContent = 'Volver a intentarlo';
+		b.onclick = function () { window.scKeep('tries', 0); location.reload(); };
+		e.append(document.createElement('br'), b);
+	};
+	// A download broke off: once more, as soon as the server answers.
+	var late = false;
+	window.scAgain = function (why) {
+		if (late) return;
+		late = window.scLate = true;
+		console.warn('download', why);
+		var tries = window.scKeep('tries'), say = document.getElementById('say');
+		window.scKeep('tries', tries + 1);
+		if (tries >= 4) return window.scFail('No se ha podido cargar el juego. Mira la conexión y vuelve a intentarlo.\n' + (why && why.message || why));
+		if (/another version/.test(why && why.message)) return window.scRenew();
+		if (say) say.textContent = 'Se ha cortado la conexión. En cuanto vuelva, seguimos.';
+		(function ask() {
+			setTimeout(function () {
+				soon(plain('index.programs.js?' + Date.now(), { cache: 'no-store' }), 6000).then(function (r) { if (r && r.ok) location.reload(); else ask(); });
+			}, 1500);
+		})();
+	};
+	// This page is older than what the server has: it was the one kept in this device. Out with it, and again.
+	window.scRenew = function () {
+		var all = [];
+		if ('caches' in window) all.push(caches.keys().then(function (k) { return Promise.all(k.map(function (n) { return caches.delete(n); })); }));
+		if ('serviceWorker' in navigator) all.push(navigator.serviceWorker.getRegistrations().then(function (k) { return Promise.all(k.map(function (w) { return w.unregister(); })); }));
+		soon(Promise.all(all), 4000).then(function () { location.reload(); });
+	};
+
 	// The browser must not throw the saved game away to make room.
 	if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
 
@@ -141,7 +230,6 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	</head>
 	<body>
 		<canvas id="canvas">Este navegador no puede con el juego: prueba con otro más nuevo.</canvas>
-		<script src="index.programs.js"></script>
 		<noscript>El juego necesita JavaScript.</noscript>
 		<div id="safe"></div>
 		<div id="status">
@@ -150,12 +238,16 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 			<div id="say">Cargando…</div>
 			<div id="status-notice"></div>
 		</div>
+		<script src="index.programs.js"></script>
 		<script src="index.js"></script>
 		<script>
 (function () {
 	// What to download: tools/web_packs.mjs writes it here. null: one index.pck with everything.
-	const PACKS = {"pc":[{"file":"index.pck?v=aab9468b","size":20064876},{"file":"later.pck?v=e1f34afe","size":23178772}],"phone":[{"file":"phone.pck?v=68f891e6","size":20064876},{"file":"later.pck?v=e1f34afe","size":23178772}]};
-	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":58090208,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+	const PACKS = {"pc":[{"file":"index.pck?v=47f5a116","size":20210672},{"file":"later.pck?v=1e368fd6","size":25911392}],"phone":[{"file":"phone.pck?v=3da87ab8","size":20210672},{"file":"later.pck?v=1e368fd6","size":25911392}]};
+	// Something of the page itself did not come. Without programs.js a phone would take the computer's pack.
+	if (!window.Engine || PACKS && !window.scPrograms) return window.scAgain(window.Engine ? 'programs.js' : 'index.js');
+	const again = window.scAgain, fail = window.scFail;
+	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":60966768,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
 	let rest = null;
 	if (PACKS) {
 		// The kind of textures this graphics card reads (window.scGl: programs.js).
@@ -174,29 +266,6 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	const engine = new Engine(config);
 	const $ = (id) => document.getElementById(id);
 
-	function fail(err) {
-		console.error(err);
-		$('bar').style.display = $('say').style.display = 'none';
-		$('status-notice').style.display = 'block';
-		$('status-notice').textContent = err;
-	}
-
-	// The download broke off: once more, as soon as the server answers.
-	let over = false;
-	async function again(err) {
-		if (over) return;
-		over = true;
-		console.warn('download', err);
-		const tries = Number(sessionStorage.getItem('scTries')) || 0;
-		sessionStorage.setItem('scTries', tries < 4 ? tries + 1 : 0);
-		if (tries >= 4) return fail('No se ha podido cargar el juego. Mira la conexión y recarga la página.\n' + (err && err.message || err));
-		$('say').textContent = 'Se ha cortado la conexión. En cuanto vuelva, seguimos.';
-		for (let there = false; !there;) {
-			await new Promise((r) => setTimeout(r, 1500));
-			there = await fetch('index.programs.js?' + Date.now(), { cache: 'no-store' }).then((r) => r.ok, () => false);
-		}
-		location.reload();
-	}
 	const make = WebAssembly.instantiateStreaming;
 	if (make) WebAssembly.instantiateStreaming = (...x) => { const r = make.apply(WebAssembly, x); r.catch(again); return r; };
 
@@ -208,10 +277,11 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	// The rest of the game comes while the menu opens (WebPage in the game waits
 	// for scLater where it needs it; scLaterAt is how much of it is here, 0..1).
 	async function bring(f) {
-		for (let wait = 500, tries = 0; ; wait = Math.min(wait * 2, 8000), tries++) {
+		for (let wait = 500, other = 0; ; wait = Math.min(wait * 2, 8000)) {
 			try {
-				const r = await fetch(f.file), all = new Uint8Array(f.size), from = r.body.getReader();
+				const r = await fetch(f.file);
 				if (!r.ok) throw new Error(r.status);
+				const all = new Uint8Array(f.size), from = r.body.getReader();
 				let at = 0;
 				for (;;) {
 					const { done, value } = await from.read();
@@ -222,12 +292,15 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 					window.scLaterAt = at / f.size;
 				}
 				if (at !== f.size) throw new Error('another version');
-				sessionStorage.removeItem('scAgain');
+				window.scKeep('renewed', 0);
 				return all;
 			} catch (e) {
-				console.warn(f.file, e);
-				// The game was updated between one pack and the other: start again, once.
-				if (e.message === 'another version' && tries > 1 && !sessionStorage.getItem('scAgain')) { sessionStorage.setItem('scAgain', '1'); location.reload(); }
+				console.warn('download', f.file, e);
+				// The game was updated between one pack and the other: start again, with the page of now.
+				if (e.message === 'another version' && ++other > 1 && window.scKeep('renewed') < 3) {
+					window.scKeep('renewed', window.scKeep('renewed') + 1);
+					return window.scRenew();
+				}
 				await new Promise((r) => setTimeout(r, wait));
 			}
 		}
@@ -235,11 +308,11 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	let coming = null, started = null;
 	const running = new Promise((r) => { started = r; });
 	const next = () => {
-		if (rest && !coming) coming = bring(rest).then((all) => running.then(() => { engine.copyToFS('/later.pck', all); window.scLater = 1; }));
+		if (rest && !coming) coming = bring(rest).then((all) => all && running.then(() => { engine.copyToFS('/later.pck', all); window.scLater = 1; }));
 	};
 	engine.startGame({
 		onProgress(current, total) {
-			if (over) return;
+			if (window.scLate) return;
 			const p = total > 0 ? Math.min(current / total, 1) : 0;
 			if (p >= 1) next();
 			$('fill').style.width = p * 100 + '%';
@@ -248,7 +321,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	}).then(() => {
 		started();
 		next();
-		sessionStorage.removeItem('scTries');
+		window.scKeep('tries', 0);
 		$('status').style.opacity = 0;
 		$('status').style.pointerEvents = 'none';
 		setTimeout(() => $('status').remove(), 400);
