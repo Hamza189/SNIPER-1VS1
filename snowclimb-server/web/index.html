@@ -153,7 +153,25 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 		<script src="index.js"></script>
 		<script>
 (function () {
-	const engine = new Engine({"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":54493444,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"});
+	// What to download: tools/web_packs.mjs writes it here. null: one index.pck with everything.
+	const PACKS = {"pc":[{"file":"index.pck?v=58ca27ce","size":19676020},{"file":"later.pck?v=0ca45e9e","size":19975552}],"phone":[{"file":"phone.pck?v=f89b2c16","size":19676020},{"file":"later.pck?v=0ca45e9e","size":19975552}]};
+	const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":true,"fileSizes":{"index.pck":54499300,"index.wasm":38034280},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4,"serviceWorker":"index.service.worker.js"};
+	let rest = null;
+	if (PACKS) {
+		// The kind of textures this graphics card reads (window.scGl: programs.js).
+		const has = (e) => window.scGl && window.scGl.getExtension(e);
+		const pc = (has('EXT_texture_compression_bptc') && has('WEBGL_compressed_texture_s3tc')) || !(has('WEBGL_compressed_texture_astc') || has('WEBGL_compressed_texture_etc'));
+		const [first, second] = pc ? PACKS.pc : PACKS.phone;
+		// A phone that reads some of the computer's kind too: the engine would look for those, and its pack has none.
+		if (!pc) {
+			const all = window.scGl.getSupportedExtensions.bind(window.scGl);
+			window.scGl.getSupportedExtensions = () => all().filter((e) => !/s3tc|bptc/.test(e));
+		}
+		config.mainPack = first.file;
+		config.fileSizes[first.file] = first.size;
+		rest = second;
+	}
+	const engine = new Engine(config);
 	const $ = (id) => document.getElementById(id);
 
 	function fail(err) {
@@ -168,13 +186,48 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 		fail('Este navegador no puede con el juego. Actualízalo o prueba con otro.\n' + missing.join(' · '));
 		return;
 	}
+	// The rest of the game comes while the menu opens (WebPage in the game waits
+	// for scLater where it needs it; scLaterAt is how much of it is here, 0..1).
+	async function bring(f) {
+		for (let wait = 500, tries = 0; ; wait = Math.min(wait * 2, 8000), tries++) {
+			try {
+				const r = await fetch(f.file), all = new Uint8Array(f.size), from = r.body.getReader();
+				if (!r.ok) throw new Error(r.status);
+				let at = 0;
+				for (;;) {
+					const { done, value } = await from.read();
+					if (done) break;
+					if (at + value.length > f.size) throw new Error('another version');
+					all.set(value, at);
+					at += value.length;
+					window.scLaterAt = at / f.size;
+				}
+				if (at !== f.size) throw new Error('another version');
+				sessionStorage.removeItem('scAgain');
+				return all;
+			} catch (e) {
+				console.warn(f.file, e);
+				// The game was updated between one pack and the other: start again, once.
+				if (e.message === 'another version' && tries > 1 && !sessionStorage.getItem('scAgain')) { sessionStorage.setItem('scAgain', '1'); location.reload(); }
+				await new Promise((r) => setTimeout(r, wait));
+			}
+		}
+	}
+	let coming = null, started = null;
+	const running = new Promise((r) => { started = r; });
+	const next = () => {
+		if (rest && !coming) coming = bring(rest).then((all) => running.then(() => { engine.copyToFS('/later.pck', all); window.scLater = 1; }));
+	};
 	engine.startGame({
 		onProgress(current, total) {
 			const p = total > 0 ? Math.min(current / total, 1) : 0;
+			if (p >= 1) next();
 			$('fill').style.width = p * 100 + '%';
 			$('say').textContent = p >= 1 ? 'Preparando la nieve…' : 'Cargando… ' + Math.floor(p * 100) + ' %';
 		},
 	}).then(() => {
+		started();
+		next();
 		$('status').style.opacity = 0;
 		$('status').style.pointerEvents = 'none';
 		setTimeout(() => $('status').remove(), 400);

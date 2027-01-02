@@ -6,16 +6,25 @@
 // tools/web_shaders.mjs; a program that is not in it, or has changed since, is
 // compiled by the game as always. In a browser where the game writes its shaders
 // in another way, it notices at once and stops.
+// The menu uses less than a third of them, and making them all kept it waiting
+// for 20 s. First go those of the menu (m), as fast as they can. Once it moves it
+// asks for the rest (scMore), a few at a time so that it does not stutter. A
+// loading screen asks for the ones it needs (scNeed: w worlds, k what other
+// worlds may have, h island, i endless run), as fast as they can; while
+// somebody plays, none is made.
 (function () {
 	'use strict';
 	var began = performance.now();
-	var state = window.scPrograms = { total: 0, made: 0, used: 0, missed: 0, strange: 0, ms: 0 };
+	var state = window.scPrograms = { total: 0, made: 0, used: 0, missed: 0, strange: 0, first: 0, ms: 0 };
 	window.scBusy = 1;  // ShaderWarmer waits for this to be 0
-	function end() { window.scBusy = 0; state.ms = Math.round(performance.now() - began); }
+	function end() { window.scBusy = 0; list = []; going = []; state.ms = Math.round(performance.now() - began); }
+	var list = [], going = [], menu = 0, more = false, hurry = 'm';
+	window.scMore = function () {};
+	window.scNeed = function () { return 0; };
 
 	// The same attributes as the engine, which will get this same context.
 	var canvas = document.getElementById('canvas');
-	var gl = canvas && canvas.getContext('webgl2', { alpha: false, depth: true, stencil: false, antialias: false, premultipliedAlpha: true,
+	var gl = window.scGl = canvas && canvas.getContext('webgl2', { alpha: false, depth: true, stencil: false, antialias: false, premultipliedAlpha: true,
 		preserveDrawingBuffer: true, powerPreference: 'default', failIfMajorPerformanceCaveat: false });
 	var par = gl && gl.getExtension('KHR_parallel_shader_compile');
 	if (!par) return end();
@@ -26,7 +35,7 @@
 		'transformFeedbackVaryings'].forEach(function (k) { real[k] = gl[k].bind(gl); });
 	var known = new Map();   // text of a shader -> its number
 	var waiting = new Map(); // what a program is made of -> {vert, frag, tf, prog}
-	var list = [], keys = new Set();
+	var keys = new Set();
 	function key(v, f, tf) { return v + ' ' + f + ' ' + (tf ? JSON.stringify(tf) : ''); }
 
 	// What the game sees. Its program keeps being its own object, which stands
@@ -89,13 +98,24 @@
 			return t;
 		});
 		list = d.programs.map(function (p) {
-			var w = { k: key(p.s[0], p.s[1], p.v), vert: texts[p.s[0]], frag: texts[p.s[1]], tf: p.v, prog: null };
+			var w = { k: key(p.s[0], p.s[1], p.v), vert: texts[p.s[0]], frag: texts[p.s[1]], tf: p.v, prog: null, in: p.in || '' };
+			if (w.in.indexOf('m') >= 0) menu++;
 			waiting.set(w.k, w);
 			keys.add(w.k);
 			return w;
 		});
 		state.total = list.length;
-		var going = [], most = 16;
+		function wanted(w) { for (var i = 0; i < hurry.length; i++) if (w.in.indexOf(hurry[i]) >= 0) return true; return false; }
+		// How many of those a screen needs are still to be made.
+		window.scNeed = function (where) {
+			if (hurry !== where) {
+				hurry = where;
+				more = false;
+				list.sort(function (a, b) { return wanted(b) - wanted(a); });
+			}
+			return list.concat(going).filter(function (w) { return wanted(w) && waiting.get(w.k) === w; }).length;
+		};
+		window.scMore = function () { if (!more) { more = true; hurry = 'm'; } };
 		(function step() {
 			if (gl.isContextLost()) return end();
 			going = going.filter(function (w) {
@@ -103,13 +123,14 @@
 				state.made++;
 				return false;
 			});
-			while (going.length < most && list.length) {
+			if (!state.first && state.made >= menu) state.first = Math.round(performance.now() - began);
+			while (list.length && (wanted(list[0]) ? going.length < 16 : more && going.length < 2)) {
 				var w = list.shift();
 				if (waiting.get(w.k) !== w) { state.made++; continue; }  // the game was first
 				make(w);
 				going.push(w);
 			}
-			if (going.length || list.length) setTimeout(step, 6); else end();
+			if (going.length || list.length) setTimeout(step, going.length > 2 ? 6 : 30); else end();
 		})();
 	}).catch(end);
 })();

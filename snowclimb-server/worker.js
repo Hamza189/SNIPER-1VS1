@@ -66,9 +66,9 @@ function json(obj, status = 200) {
 
 // The web build (tools/pack_web.sh) is served from the same address when the
 // Worker has static assets: the game page at /, the server on WebSocket / and
-// /api/*. index.wasm and index.pck are stored gzipped in parts (25 MiB limit
-// per asset) and joined here.
-const BIG = { "/index.wasm": "application/wasm", "/index.pck": "application/octet-stream" };
+// /api/*. index.wasm and the packs (*.pck) are stored compressed and in parts
+// (25 MiB limit per asset; tools/web_packs.mjs) and joined here.
+const BIG = /^\/[\w.]+\.(wasm|pck)$/;
 
 async function health(env, url) {
   const r = await env.LOBBY.get(env.LOBBY.idFromName("main")).fetch(new Request(url.origin + "/stats"));
@@ -87,17 +87,17 @@ async function joinedAsset(request, env, url, ctx) {
   if (!info) return new Response("Not found", { status: 404 });
   // After 10 minutes the browser asks again, but with the tag it has: if the
   // game is still the same, nothing is downloaded.
-  const headers = { "Content-Type": BIG[url.pathname], "Cache-Control": "public, max-age=600" };
+  const headers = { "Content-Type": name.endsWith(".wasm") ? "application/wasm" : "application/octet-stream", "Cache-Control": "public, max-age=600" };
   if (info.tag) {
     headers.ETag = `W/"${info.tag}"`;
     const known = (request.headers.get("If-None-Match") || "").split(",").map((t) => t.trim().replace(/^W\//, ""));
     if (known.includes(`"${info.tag}"`)) return new Response(null, { status: 304, headers });
   }
-  headers["Content-Encoding"] = "gzip";
+  headers["Content-Encoding"] = info.br ? "br" : "gzip";
   if (request.method === "HEAD") return new Response(null, { headers });
   const { readable, writable } = new FixedLengthStream(info.size);
   // All the parts are asked for at once, so the next one is there in time.
-  const parts = Array.from({ length: info.parts }, (_, i) => env.ASSETS.fetch(new Request(`${url.origin}/${name}.gz.${i}`)));
+  const parts = Array.from({ length: info.parts }, (_, i) => env.ASSETS.fetch(new Request(`${url.origin}/${name}.${info.br ? "br" : "gz"}.${i}`)));
   for (const p of parts) p.catch(() => {});
   ctx.waitUntil((async () => {
     try {
@@ -126,8 +126,8 @@ export default {
     if (url.pathname === "/health") return health(env, url);
     if (url.pathname === "/privacidad") return page("Privacidad", PRIVACY);
     if (env.ASSETS) {
-      if (BIG[url.pathname]) return joinedAsset(request, env, url, ctx);
-      if (url.pathname === "/parts.json" || /\.gz\.\d+$/.test(url.pathname)) return new Response("Not found", { status: 404 });
+      if (BIG.test(url.pathname)) return joinedAsset(request, env, url, ctx);
+      if (url.pathname === "/parts.json" || /\.(gz|br)\.\d+$/.test(url.pathname)) return new Response("Not found", { status: 404 });
       return env.ASSETS.fetch(request);
     }
     if (url.pathname === "/") return health(env, url);
