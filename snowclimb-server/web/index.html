@@ -181,6 +181,25 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 		$('status-notice').textContent = err;
 	}
 
+	// The download broke off: once more, as soon as the server answers.
+	let over = false;
+	async function again(err) {
+		if (over) return;
+		over = true;
+		console.warn('download', err);
+		const tries = Number(sessionStorage.getItem('scTries')) || 0;
+		sessionStorage.setItem('scTries', tries < 4 ? tries + 1 : 0);
+		if (tries >= 4) return fail('No se ha podido cargar el juego. Mira la conexión y recarga la página.\n' + (err && err.message || err));
+		$('say').textContent = 'Se ha cortado la conexión. En cuanto vuelva, seguimos.';
+		for (let there = false; !there;) {
+			await new Promise((r) => setTimeout(r, 1500));
+			there = await fetch('index.programs.js?' + Date.now(), { cache: 'no-store' }).then((r) => r.ok, () => false);
+		}
+		location.reload();
+	}
+	const make = WebAssembly.instantiateStreaming;
+	if (make) WebAssembly.instantiateStreaming = (...x) => { const r = make.apply(WebAssembly, x); r.catch(again); return r; };
+
 	const missing = Engine.getMissingFeatures({ threads: false });
 	if (missing.length !== 0) {
 		fail('Este navegador no puede con el juego. Actualízalo o prueba con otro.\n' + missing.join(' · '));
@@ -220,6 +239,7 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	};
 	engine.startGame({
 		onProgress(current, total) {
+			if (over) return;
 			const p = total > 0 ? Math.min(current / total, 1) : 0;
 			if (p >= 1) next();
 			$('fill').style.width = p * 100 + '%';
@@ -228,10 +248,11 @@ input, textarea { -webkit-user-select: text; user-select: text; }
 	}).then(() => {
 		started();
 		next();
+		sessionStorage.removeItem('scTries');
 		$('status').style.opacity = 0;
 		$('status').style.pointerEvents = 'none';
 		setTimeout(() => $('status').remove(), 400);
-	}, (err) => fail('No se ha podido cargar el juego. Mira la conexión y recarga la página.\n' + (err && err.message || err)));
+	}, again);
 }());
 		</script>
 	</body>
