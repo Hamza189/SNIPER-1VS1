@@ -173,6 +173,13 @@ function whereOn(c) {
   return (on || isle).n;
 }
 
+// A place and a few numbers, as the real game sends them: the others do not get anything else.
+function goodState(m) {
+  const num = (v, most = 1e12) => typeof v === "number" && Math.abs(v) <= most;
+  return Array.isArray(m.p) && m.p.length === 3 && m.p.every((v) => num(v, 1e5)) && ["y", "h", "v", "f", "s", "d", "c", "i"].every((k) => !(k in m) || num(m[k]))
+    && (!("b" in m) || (Array.isArray(m.b) && m.b.length <= 21 && m.b.every((v) => num(v))));
+}
+
 function cleanOutfit(o) {
   const out = {};
   if (!o || typeof o !== "object") return out;
@@ -412,6 +419,7 @@ export class LobbyDO {
   // Token bucket: STATE_RATE per second on average, but a burst of updates that
   // waited in a phone's network queue is not dropped.
   stateOf(client, msg) {
+    if (!goodState(msg)) return null;
     const now = Date.now();
     client.tokens = Math.min(STATE_BURST, (client.tokens ?? STATE_BURST) + (now - (client.lastState || now)) * STATE_RATE / 1000);
     client.lastState = now;
